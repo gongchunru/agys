@@ -1,0 +1,305 @@
+import SwiftUI
+import XCTest
+
+@testable import agys
+
+final class CoreTests: XCTestCase {
+  let fixture = Data(
+    #"[{"email":"a@example.org","groups":[{"displayName":"Claude and GPT models","buckets":[{"window":"5h","remainingFraction":0.01}]},{"displayName":"Gemini Models","buckets":[{"window":"weekly","remainingFraction":0.83},{"window":"5h","remainingFraction":0.42,"resetTime":"2026-12-15T08:01:02.123Z"}]}]}]"#
+      .utf8)
+  func testQuota() throws {
+    let q = try Quota.read(fixture, email: "a@example.org")
+    XCTAssertEqual(q.minPercent, 42)
+    XCTAssertEqual(q.week?.percent, 83)
+    XCTAssertNotNil(q.hours?.reset)
+    XCTAssertEqual(q.groups.map(\.name), ["Gemini", "Claude/GPT"])
+    XCTAssertEqual(q.groups.first?.buckets.map(\.window), ["weekly", "5h"])
+    XCTAssertEqual(q.groups.last?.buckets.first?.percent, 1)
+    XCTAssertThrowsError(try Quota.read(fixture, email: "b@example.org"))
+  }
+  func testList() {
+    let accounts = Account.parse(
+      Data("  1  a@example.org   Work One\n* 2  b.demo@example.org   \n".utf8))
+    XCTAssertEqual(accounts.count, 2)
+    XCTAssertEqual(accounts.first?.alias, "Work One")
+    XCTAssertEqual(accounts.first?.name, "Work One")
+    XCTAssertEqual(accounts.last?.active, true)
+    XCTAssertEqual(accounts.last?.name, "b.demo")
+  }
+  func testTierBadge() {
+    XCTAssertEqual(TierBadge.parse("Google AI Ultra"), .ultra)
+    XCTAssertEqual(TierBadge.parse("Google AI Pro"), .pro)
+    XCTAssertEqual(TierBadge.parse("Antigravity Starter Quota"), .starter)
+    XCTAssertEqual(TierBadge.parse("Free"), .free)
+    XCTAssertEqual(TierBadge.parse("Google AI Enterprise Quota"), .other("Enterprise"))
+    XCTAssertNil(TierBadge.parse(nil))
+    XCTAssertNil(TierBadge.parse("   "))
+  }
+  func testMask() {
+    XCTAssertEqual(Mask.name("alice.demo"), "a••••")
+    XCTAssertEqual(Mask.name("工作"), "工••••")
+    XCTAssertEqual(Mask.name(""), "••••")
+    XCTAssertEqual(Mask.email("alice.demo@example.org"), "a••••@example.org")
+    XCTAssertEqual(Mask.email("a@example.org"), "a••••@example.org")
+    XCTAssertEqual(Mask.email("not-an-email"), "n••••")
+  }
+  func testResolveCLI() {
+    XCTAssertEqual(
+      Backend.resolveCLI(
+        env: ["AGYS_CLI": "/custom/bin/mycli", "PATH": "/usr/bin"],
+        home: "/Users/demo",
+        exists: { $0 == "/custom/bin/mycli" }),
+      "/custom/bin/mycli"
+    )
+    XCTAssertEqual(
+      Backend.resolveCLI(
+        env: ["PATH": "/opt/custom:/usr/bin"],
+        home: "/Users/demo",
+        exists: { $0 == "/opt/custom/agyx" }),
+      "/opt/custom/agyx"
+    )
+    XCTAssertEqual(
+      Backend.resolveCLI(
+        env: [:],
+        home: "/Users/demo",
+        exists: { $0 == "/Users/demo/.local/bin/agyx" }),
+      "/Users/demo/.local/bin/agyx"
+    )
+    XCTAssertNil(Backend.resolveCLI(env: [:], home: "/Users/demo", exists: { _ in false }))
+  }
+  func testSchedule() {
+    let now = Date()
+    var s = Schedule(attempted: now.addingTimeInterval(-901))
+    XCTAssertTrue(s.due(active: true, minutes: 15, now: now))
+    XCTAssertFalse(s.due(active: false, minutes: 15, now: now))
+    XCTAssertFalse(Schedule().due(active: true, minutes: 0))
+    s.failures = 1
+    XCTAssertFalse(s.due(active: true, minutes: 15, now: now))
+  }
+  @MainActor func testPreview() async throws {
+    let m = Model()
+    let tiers = ["Google AI Ultra", "Google AI Pro", "Antigravity Starter Quota"]
+    let emails = ["alpha.work@example.org", "longusername14@example.org", "backup03@example.org"]
+    for i in 1...3 {
+      let a = Account(
+        number: i, email: emails[i - 1], alias: i == 1 ? "工作" : "", active: i == 1)
+      m.accounts.append(a)
+      if i == 3 {
+        let starterOnly = #"[{"email":"backup03@example.org","tier":"Antigravity Starter Quota","groups":[{"displayName":"Gemini Models","buckets":[{"window":"weekly","remainingFraction":1.0}]}]}]"#
+        m.quotas[a.id] = try Quota.read(Data(starterOnly.utf8), email: a.email)
+      } else {
+        let sample = String(decoding: fixture, as: UTF8.self)
+          .replacingOccurrences(of: "a@example.org", with: a.email)
+          .replacingOccurrences(of: "\"groups\"", with: "\"tier\":\"\(tiers[i - 1])\",\"groups\"")
+          .replacingOccurrences(of: "0.42", with: ["0.64", "0.12"][i - 1])
+          .replacingOccurrences(of: "0.83", with: ["0.83", "0.45"][i - 1])
+        m.quotas[a.id] = try Quota.read(Data(sample.utf8), email: a.email)
+      }
+    }
+    let prefs = UserDefaults(suiteName: UUID().uuidString)!
+    for compact in [true, false] {
+      prefs.set(compact, forKey: "compact")
+      for dark in [false, true] {
+        let suffix = dark ? "-dark" : ""
+        let file = (compact ? "agys-compact" : "agys-preview") + suffix + ".png"
+        let view = Panel(model: m).defaultAppStorage(prefs).background(.background).environment(
+          \.colorScheme, dark ? .dark : .light)
+        let host = NSHostingView(rootView: view)
+        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let size = host.fittingSize
+        host.frame = NSRect(origin: .zero, size: size)
+        host.layoutSubtreeIfNeeded()
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        XCTAssertEqual(Int(size.width), 500)
+        try rep.representation(using: .png, properties: [:])?.write(
+          to: URL(fileURLWithPath: NSTemporaryDirectory() + file))
+        print(NSTemporaryDirectory() + file)
+      }
+    }
+    prefs.set(true, forKey: "compact")
+    prefs.set(true, forKey: "mail")
+    prefs.set(false, forKey: "privacy")
+    prefs.set(true, forKey: "rings")
+    let ringsRenderer = ImageRenderer(
+      content: Panel(model: m, initialExpanded: [emails[0]]).defaultAppStorage(prefs)
+        .background(.background).environment(\.colorScheme, .dark))
+    ringsRenderer.scale = 2
+    let ringsBitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(ringsRenderer.cgImage))
+    XCTAssertEqual(ringsBitmap.pixelsWide, 1000)
+    try ringsBitmap.representation(using: .png, properties: [:])?.write(
+      to: URL(fileURLWithPath: NSTemporaryDirectory() + "agys-rings-expanded-dark.png"))
+    print(NSTemporaryDirectory() + "agys-rings-expanded-dark.png")
+
+    let ringsCompactRenderer = ImageRenderer(
+      content: Panel(model: m).defaultAppStorage(prefs)
+        .background(.background).environment(\.colorScheme, .dark))
+    ringsCompactRenderer.scale = 2
+    let ringsCompactBitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(ringsCompactRenderer.cgImage))
+    XCTAssertEqual(ringsCompactBitmap.pixelsWide, 1000)
+    try ringsCompactBitmap.representation(using: .png, properties: [:])?.write(
+      to: URL(fileURLWithPath: NSTemporaryDirectory() + "agys-rings-compact-dark.png"))
+    print(NSTemporaryDirectory() + "agys-rings-compact-dark.png")
+
+    prefs.set(false, forKey: "rings")
+    let expandedRenderer = ImageRenderer(
+      content: Panel(model: m, initialExpanded: [emails[0]]).defaultAppStorage(prefs)
+        .background(.background).environment(\.colorScheme, .dark))
+    expandedRenderer.scale = 2
+    let expandedBitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(expandedRenderer.cgImage))
+    XCTAssertEqual(expandedBitmap.pixelsWide, 1000)
+    try expandedBitmap.representation(using: .png, properties: [:])?.write(
+      to: URL(fileURLWithPath: NSTemporaryDirectory() + "agys-expanded-one-dark.png"))
+    print(NSTemporaryDirectory() + "agys-expanded-one-dark.png")
+    prefs.set(true, forKey: "privacy")
+    let privacyRenderer = ImageRenderer(
+      content: Panel(model: m).defaultAppStorage(prefs).background(.background).environment(
+        \.colorScheme, .dark))
+    privacyRenderer.scale = 2
+    let privacyBitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(privacyRenderer.cgImage))
+    XCTAssertEqual(privacyBitmap.pixelsWide, 1000)
+    try privacyBitmap.representation(using: .png, properties: [:])?.write(
+      to: URL(fileURLWithPath: NSTemporaryDirectory() + "agys-privacy-dark.png"))
+    print(NSTemporaryDirectory() + "agys-privacy-dark.png")
+  }
+}
+
+extension CoreTests {
+  @MainActor func testOneAccount() async throws {
+    let m = Model()
+    var calls: [[String]] = []
+    let data = fixture
+    m.run = { args in
+      calls.append(args)
+      return data
+    }
+    m.accounts = Account.parse(Data("* 1  a@example.org\n  2  b@example.org".utf8))
+    m.refresh(m.accounts[0])
+    m.refresh(m.accounts[0])
+    for _ in 0..<100 where !m.busy.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+    XCTAssertEqual(calls, [["usage", "a@example.org", "--json"]])
+    XCTAssertEqual(m.quotas.count, 1)
+  }
+}
+
+extension CoreTests {
+  func testWeeklyOnly() throws {
+    let data = Data(
+      #"[{"email":"a@example.org","groups":[{"displayName":"Gemini Models","buckets":[{"window":"weekly","remainingFraction":0.38}]}]}]"#
+        .utf8)
+    let q = try Quota.read(data, email: "a@example.org")
+    XCTAssertNil(q.hours)
+    XCTAssertEqual(q.minPercent, 38)
+  }
+  @MainActor func testSelectWithoutTouchingLogin() async throws {
+    let m = Model()
+    let first = "* 1  a@example.org\n  2  b@example.org"
+    let second = "  1  a@example.org\n* 2  b@example.org"
+    m.accounts = Account.parse(Data(first.utf8))
+    for a in m.accounts { m.schedule[a.id] = Schedule(attempted: Date()) }
+    var calls: [[String]] = []
+    m.run = { args in
+      calls.append(args)
+      return Data(second.utf8)
+    }
+    m.select(m.accounts[1])
+    for _ in 0..<100 where m.switching != nil || m.listing {
+      try await Task.sleep(for: .milliseconds(3))
+    }
+    XCTAssertEqual(calls, [["use", "b@example.org"], ["ls"]])
+    XCTAssertEqual(m.active?.number, 2)
+  }
+}
+
+extension CoreTests {
+  @MainActor func testSixAccountMenuHeight() async {
+    let m = Model()
+    m.accounts = (1...6).map {
+      Account(number: $0, email: "demo\($0)@example.org", alias: "Demo \($0)", active: $0 == 1)
+    }
+    for compact in [true, false] {
+      let prefs = UserDefaults(suiteName: UUID().uuidString)!
+      prefs.set(compact, forKey: "compact")
+      let host = NSHostingView(rootView: Panel(model: m).defaultAppStorage(prefs))
+      let minimum = host.fittingSize.height
+      let renderer = ImageRenderer(content: host.rootView)
+      renderer.proposedSize = ProposedViewSize(width: 500, height: 100)
+      let compressed = renderer.cgImage?.height ?? 0
+      print("compressed=\(compressed)")
+      XCTAssertGreaterThan(compressed, 300)
+      print("compact=\(compact) minimum=\(minimum) intrinsic=\(host.intrinsicContentSize.height)")
+      XCTAssertGreaterThan(minimum, 300)
+      XCTAssertGreaterThan(host.intrinsicContentSize.height, 300)
+    }
+  }
+  @MainActor func testMenuBarIconRender() throws {
+    let cases = [
+      ("sparkles", "G 93%", "agys-menubar-normal.png"),
+      ("gauge.with.dots.needle.0percent", "G 12%", "agys-menubar-low.png"),
+      ("exclamationmark.triangle", "G —", "agys-menubar-fail.png"),
+    ]
+    for (symbol, text, file) in cases {
+      let img = MenuBarIcon.image(symbol: symbol, text: text)
+      XCTAssertTrue(img.isTemplate)
+      XCTAssertEqual(img.size.height, 18)
+      XCTAssertGreaterThan(img.size.width, 45)
+      let rep = try XCTUnwrap(img.representations.first as? NSBitmapImageRep)
+      // Verify icon area (left 16pt) actually has non-transparent pixels.
+      var iconPixels = 0
+      for y in 0..<rep.pixelsHigh {
+        for x in 0..<min(32, rep.pixelsWide) {
+          if (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.1 { iconPixels += 1 }
+        }
+      }
+      XCTAssertGreaterThan(iconPixels, 20, "expected visible symbol pixels for \(symbol)")
+      try rep.representation(using: .png, properties: [:])?.write(
+        to: URL(fileURLWithPath: NSTemporaryDirectory() + file))
+      print(NSTemporaryDirectory() + file)
+    }
+  }
+  @MainActor func testPopoverTopEdgePinnedOnExpandCollapse() {
+    let vis = NSRect(x: 0, y: 0, width: 1512, height: 944)
+    let topY: CGFloat = 938
+    let midX: CGFloat = 1200
+    let heights: [CGFloat] = [424, 540, 424, 591, 424]
+    for h in heights {
+      let f = StatusBarController.anchoredFrame(
+        anchorTopY: topY, anchorMidX: midX, size: NSSize(width: 500, height: h), visibleFrame: vis)
+      XCTAssertEqual(f.maxY, topY, accuracy: 0.01)
+      XCTAssertEqual(f.height, h, accuracy: 0.01)
+      XCTAssertEqual(f.width, 500, accuracy: 0.01)
+      XCTAssertGreaterThanOrEqual(f.minX, vis.minX + 8)
+      XCTAssertLessThanOrEqual(f.maxX, vis.maxX - 8)
+    }
+    // Near right edge clamps horizontally while keeping topY pinned.
+    let nearRight = StatusBarController.anchoredFrame(
+      anchorTopY: topY, anchorMidX: 1500, size: NSSize(width: 500, height: 424), visibleFrame: vis)
+    XCTAssertEqual(nearRight.maxY, topY, accuracy: 0.01)
+    XCTAssertEqual(nearRight.maxX, vis.maxX - 8, accuracy: 0.01)
+    // Invalid initial anchor (e.g. 0) must still anchor near menu bar, never bottom-left (0, 0).
+    let fallback = StatusBarController.anchoredFrame(
+      anchorTopY: 0, anchorMidX: 1200, size: .zero, visibleFrame: vis)
+    XCTAssertEqual(fallback.maxY, vis.maxY - 6, accuracy: 0.01)
+    XCTAssertGreaterThan(fallback.minY, 500)
+    XCTAssertEqual(fallback.width, 500, accuracy: 0.01)
+  }
+  @MainActor func testHostingControllerMeasuresFullSixAccountHeight() {
+    let m = Model()
+    m.accounts = (1...6).map {
+      Account(number: $0, email: "demo\($0)@example.org", alias: "", active: $0 == 1)
+    }
+    let prefs = UserDefaults(suiteName: UUID().uuidString)!
+    prefs.set(true, forKey: "compact")
+    prefs.set(true, forKey: "mail")
+    let hc = NSHostingController(
+      rootView: AnyView(Panel(model: m).defaultAppStorage(prefs)))
+    hc.sizingOptions = []
+    hc.view.frame = NSRect(x: 0, y: 0, width: StatusBarController.panelWidth, height: 200)
+    let measured = hc.sizeThatFits(
+      in: CGSize(width: StatusBarController.panelWidth, height: .greatestFiniteMagnitude))
+    print("sixAccountMeasured=\(measured)")
+    XCTAssertEqual(measured.width, StatusBarController.panelWidth, accuracy: 1)
+    XCTAssertGreaterThan(
+      measured.height, 400, "must fit header + 6 accounts + footer without clipping")
+  }
+}
