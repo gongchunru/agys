@@ -110,6 +110,24 @@ struct L10n: Sendable {
       : "仅移除本地登录记录，不会注销 Google 账号。"
   }
 
+  func cliWarningTitle(_ count: Int) -> String {
+    en
+      ? "\(count) running agy CLI \(count == 1 ? "session" : "sessions") detected"
+      : "检测到 \(count) 个运行中的 agy 终端会话"
+  }
+  var cliWarningSubtitle: String {
+    en
+      ? "May overwrite the active account when auto-refreshing tokens (~55m)"
+      : "约 55 分钟后自动刷新 token 时可能覆写当前账号"
+  }
+  var cliWarningDetails: String { en ? "Details" : "详情" }
+  var cliWarningHide: String { en ? "Hide" : "收起" }
+  var cliWarningCloseAll: String { en ? "Close All" : "全部关闭" }
+  var cliWarningClosing: String { en ? "Closing…" : "关闭中…" }
+  var tipCloseProcess: String { en ? "Close this agy process" : "关闭此 agy 进程" }
+  var tipDismissWarning: String { en ? "Dismiss warning" : "忽略提醒" }
+  func cliStarted(_ text: String) -> String { en ? "Started \(text)" : "启动于 \(text)" }
+
   func errorText(_ error: ModelError) -> String {
     switch error {
     case .cliNotFound:

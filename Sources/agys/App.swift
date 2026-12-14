@@ -366,10 +366,14 @@ struct Panel: View {
   @State var showingEditor = false
   @State var hoveredHint: String?
   @State var toggled: Set<String>
+  @State var cliWarningExpanded: Bool
   var l10n: L10n { L10n(language: language) }
-  init(model: Model, initialExpanded: Set<String> = []) {
+  init(
+    model: Model, initialExpanded: Set<String> = [], initialCLIWarningExpanded: Bool = false
+  ) {
     self.model = model
     _toggled = State(initialValue: initialExpanded)
+    _cliWarningExpanded = State(initialValue: initialCLIWarningExpanded)
   }
   func isExpanded(_ a: Account) -> Bool {
     compact ? toggled.contains(a.id) : !toggled.contains(a.id)
@@ -481,6 +485,21 @@ struct Panel: View {
         }
       }
       if let error = model.error { Text(t.errorText(error)).foregroundStyle(.orange) }
+      if !model.cliWarningSessions.isEmpty {
+        CLIWarningBanner(
+          sessions: model.cliWarningSessions,
+          terminatingPIDs: model.terminatingPIDs,
+          privacy: privacy,
+          l10n: t,
+          expanded: $cliWarningExpanded,
+          onCloseOne: { model.terminateCLISession($0) },
+          onCloseAll: { model.terminateAllCLISessions() },
+          onDismiss: {
+            cliWarningExpanded = false
+            model.dismissCLIWarning()
+          }
+        )
+      }
       if model.accounts.isEmpty && model.error == nil {
         Text(model.listing ? t.loadingAccounts : t.emptyAccounts).padding()
       }
@@ -509,6 +528,9 @@ struct Panel: View {
     }.padding(15).frame(width: StatusBarController.panelWidth)
       .fixedSize(horizontal: false, vertical: true)
       .focusEffectDisabled()
+      .onChange(of: model.cliWarningSessions.isEmpty) { _, isEmpty in
+        if isEmpty { cliWarningExpanded = false }
+      }
       .alert(t.removeConfirmTitle(removing?.number ?? 0), isPresented: $confirm) {
         Button(t.cancel, role: .cancel) {}
         Button(t.remove, role: .destructive) {
@@ -875,5 +897,141 @@ struct TierTag: View {
     }
     .fixedSize()
     .layoutPriority(1)
+  }
+}
+
+struct CLIWarningBanner: View {
+  let sessions: [RunningCLISession]
+  let terminatingPIDs: Set<Int32>
+  let privacy: Bool
+  let l10n: L10n
+  @Binding var expanded: Bool
+  let onCloseOne: (RunningCLISession) -> Void
+  let onCloseAll: () -> Void
+  let onDismiss: () -> Void
+
+  private var isClosingAll: Bool {
+    !sessions.isEmpty && sessions.allSatisfy { terminatingPIDs.contains($0.pid) }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(alignment: .top, spacing: 8) {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .font(.system(size: 13))
+          .foregroundStyle(.orange)
+          .padding(.top, 2)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(l10n.cliWarningTitle(sessions.count))
+            .font(.callout.weight(.medium))
+            .lineLimit(1)
+            .truncationMode(.tail)
+          Text(l10n.cliWarningSubtitle)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 4)
+        HStack(spacing: 6) {
+          Button {
+            expanded.toggle()
+          } label: {
+            HStack(spacing: 2) {
+              Text(expanded ? l10n.cliWarningHide : l10n.cliWarningDetails)
+              Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+
+          Button(isClosingAll ? l10n.cliWarningClosing : l10n.cliWarningCloseAll) {
+            onCloseAll()
+          }
+          .buttonStyle(.bordered)
+          .tint(.orange)
+          .controlSize(.small)
+          .disabled(isClosingAll)
+
+          Button {
+            onDismiss()
+          } label: {
+            Image(systemName: "xmark")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(.secondary)
+              .frame(width: 18, height: 18)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .help(l10n.tipDismissWarning)
+        }
+      }
+
+      if expanded {
+        Divider().overlay(Color.orange.opacity(0.22))
+        let list = VStack(alignment: .leading, spacing: 5) {
+          ForEach(sessions) { session in
+            let closing = terminatingPIDs.contains(session.pid)
+            let started = session.startedText()
+            HStack(spacing: 6) {
+              Image(systemName: "terminal")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+              Text(verbatim: "PID \(session.pid)")
+                .font(.caption.monospacedDigit().weight(.medium))
+              if !session.tty.isEmpty {
+                Text(session.tty)
+                  .font(.caption2.monospaced())
+                  .foregroundStyle(.secondary)
+              }
+              if let email = session.email, !email.isEmpty {
+                Text(privacy ? Mask.email(email) : email)
+                  .font(.caption2)
+                  .foregroundStyle(.secondary)
+                  .lineLimit(1)
+                  .truncationMode(.middle)
+              }
+              Spacer(minLength: 4)
+              if !started.isEmpty {
+                Text(l10n.cliStarted(started))
+                  .font(.caption2.monospacedDigit())
+                  .foregroundStyle(.secondary)
+              }
+              if closing {
+                ProgressView().controlSize(.mini).frame(width: 18, height: 18)
+              } else {
+                Button {
+                  onCloseOne(session)
+                } label: {
+                  Image(systemName: "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(l10n.tipCloseProcess)
+              }
+            }
+          }
+        }
+        if sessions.count > 4 {
+          ScrollView { list }.frame(height: 108)
+        } else {
+          list
+        }
+      }
+    }
+    .padding(.horizontal, 11)
+    .padding(.vertical, 9)
+    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+    .overlay(
+      RoundedRectangle(cornerRadius: 10)
+        .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75)
+    )
   }
 }

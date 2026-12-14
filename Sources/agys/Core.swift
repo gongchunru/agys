@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct Account: Codable, Identifiable, Sendable {
@@ -330,5 +331,205 @@ enum Backend {
     } onCancel: {
       box.cancel()
     }
+  }
+}
+
+struct RunningCLISession: Identifiable, Equatable, Sendable {
+  let pid: Int32
+  let ppid: Int32
+  let tty: String
+  let startedAt: Date?
+  let email: String?
+
+  var id: Int32 { pid }
+
+  func startedText(now: Date = Date()) -> String {
+    guard let startedAt else { return "" }
+    let cal = Calendar.current
+    if cal.isDate(startedAt, inSameDayAs: now) {
+      return startedAt.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+    }
+    return startedAt.formatted(
+      .dateTime.month(.twoDigits).day(.twoDigits)
+        .hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+  }
+}
+
+enum CLISessionMonitor {
+  private struct RunMetadata: Decodable {
+    let pid: Int32?
+    let child: Int32?
+    let email: String?
+  }
+
+  private static func makePSDateFormatter() -> DateFormatter {
+    let df = DateFormatter()
+    df.locale = Locale(identifier: "en_US_POSIX")
+    df.dateFormat = "EEE MMM d HH:mm:ss yyyy"
+    return df
+  }
+
+  /// 判断命令行是否属于独立的 agy CLI 进程（排除 Gemini.app 的 --hub 守护进程及其他二进制）
+  static func isCLICommand(_ args: String) -> Bool {
+    let trimmed = args.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    if trimmed.contains("--hub") || trimmed.contains(".app/Contents/") { return false }
+    let firstToken = String(trimmed.split(maxSplits: 1, whereSeparator: \.isWhitespace).first ?? "")
+    let basename = (firstToken as NSString).lastPathComponent
+    return basename == "agy"
+  }
+
+  /// 解析 `LC_ALL=C ps -axo pid=,ppid=,tty=,lstart=,args=` 输出并过滤与目标账号可能冲突的 CLI 进程
+  static func parse(
+    _ psOutput: String,
+    targetEmail: String,
+    knownEmailsByPID: [Int32: String] = [:],
+    knownEmailsByPPID: [Int32: String] = [:],
+    selfPID: Int32 = ProcessInfo.processInfo.processIdentifier
+  ) -> [RunningCLISession] {
+    let target = targetEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let dateFormatter = makePSDateFormatter()
+    var result: [RunningCLISession] = []
+    for rawLine in psOutput.split(whereSeparator: \.isNewline) {
+      let line = rawLine.trimmingCharacters(in: .whitespaces)
+      guard !line.isEmpty else { continue }
+      // 格式：PID PPID TTY DOW MON DAY HH:MM:SS YEAR ARGS...
+      let parts = line.split(maxSplits: 8, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+      guard parts.count >= 9,
+        let pid = Int32(parts[0]),
+        let ppid = Int32(parts[1]),
+        pid != selfPID
+      else { continue }
+      let args = String(parts[8])
+      guard isCLICommand(args) else { continue }
+      let rawTTY = String(parts[2])
+      let tty = (rawTTY == "??" || rawTTY == "-") ? "" : rawTTY
+      let dateStr = "\(parts[3]) \(parts[4]) \(parts[5]) \(parts[6]) \(parts[7])"
+      let startedAt = dateFormatter.date(from: dateStr)
+      let email = (knownEmailsByPID[pid] ?? knownEmailsByPPID[ppid])?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let normalizedEmail = (email?.isEmpty == false) ? email : nil
+      if let normalizedEmail, !target.isEmpty, normalizedEmail.lowercased() == target {
+        continue
+      }
+      result.append(
+        RunningCLISession(
+          pid: pid, ppid: ppid, tty: tty, startedAt: startedAt, email: normalizedEmail))
+    }
+    return result.sorted { lhs, rhs in
+      switch (lhs.startedAt, rhs.startedAt) {
+      case let (l?, r?) where l != r: return l < r
+      case (_?, nil): return true
+      case (nil, _?): return false
+      default: return lhs.pid < rhs.pid
+      }
+    }
+  }
+
+  static func loadAgyxRunMetadata(home: String = NSHomeDirectory()) -> (
+    byPID: [Int32: String], byPPID: [Int32: String]
+  ) {
+    let dir = URL(fileURLWithPath: home).appendingPathComponent(".config/agyx/run")
+    guard
+      let urls = try? FileManager.default.contentsOfDirectory(
+        at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+    else { return ([:], [:]) }
+    var byPID: [Int32: String] = [:]
+    var byPPID: [Int32: String] = [:]
+    let dec = JSONDecoder()
+    for url in urls where url.pathExtension == "json" {
+      guard let data = try? Data(contentsOf: url),
+        let meta = try? dec.decode(RunMetadata.self, from: data),
+        let email = meta.email?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !email.isEmpty
+      else { continue }
+      if let child = meta.child { byPID[child] = email }
+      if let parent = meta.pid { byPPID[parent] = email }
+    }
+    return (byPID, byPPID)
+  }
+
+  private static func runPS(_ args: [String]) -> String? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/ps")
+    p.arguments = args
+    var env = ProcessInfo.processInfo.environment
+    env["LC_ALL"] = "C"
+    p.environment = env
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    p.standardInput = FileHandle.nullDevice
+    do {
+      try p.run()
+      let data = out.fileHandleForReading.readDataToEndOfFile()
+      p.waitUntilExit()
+      guard p.terminationStatus == 0 else { return nil }
+      return String(decoding: data, as: UTF8.self)
+    } catch {
+      return nil
+    }
+  }
+
+  static func detectConflicting(targetEmail: String) async -> [RunningCLISession] {
+    await Task.detached(priority: .utility) {
+      guard let output = runPS(["-axo", "pid=,ppid=,tty=,lstart=,args="]) else { return [] }
+      let meta = loadAgyxRunMetadata()
+      return parse(
+        output, targetEmail: targetEmail,
+        knownEmailsByPID: meta.byPID, knownEmailsByPPID: meta.byPPID)
+    }.value
+  }
+
+  private static func isStillTargetCLI(_ pid: Int32) -> Bool {
+    guard let out = runPS(["-o", "args=", "-p", "\(pid)"]) else { return false }
+    return isCLICommand(out)
+  }
+
+  private static func isAlive(_ pid: Int32) -> Bool {
+    if Darwin.kill(pid, 0) == 0 { return true }
+    return errno == EPERM
+  }
+
+  /// 安全终止指定 agy CLI 进程（发信号前二次校验命令，先 SIGTERM 后按需 SIGKILL），返回已停止的 PID 集合
+  static func terminate(_ pids: [Int32]) async -> Set<Int32> {
+    let unique = Array(Set(pids))
+    guard !unique.isEmpty else { return [] }
+    return await Task.detached(priority: .utility) {
+      var stopped = Set<Int32>()
+      var signaled: [Int32] = []
+      for pid in unique {
+        if !isAlive(pid) {
+          stopped.insert(pid)
+          continue
+        }
+        guard isStillTargetCLI(pid) else { continue }
+        _ = Darwin.kill(pid, SIGTERM)
+        signaled.append(pid)
+      }
+      if !signaled.isEmpty {
+        for _ in 0..<8 {
+          try? await Task.sleep(for: .milliseconds(150))
+          if signaled.allSatisfy({ !isAlive($0) }) { break }
+        }
+        var forced: [Int32] = []
+        for pid in signaled where isAlive(pid) {
+          if isStillTargetCLI(pid) {
+            _ = Darwin.kill(pid, SIGKILL)
+            forced.append(pid)
+          }
+        }
+        if !forced.isEmpty {
+          for _ in 0..<4 {
+            try? await Task.sleep(for: .milliseconds(100))
+            if forced.allSatisfy({ !isAlive($0) }) { break }
+          }
+        }
+        for pid in signaled where !isAlive(pid) {
+          stopped.insert(pid)
+        }
+      }
+      return stopped
+    }.value
   }
 }

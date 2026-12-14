@@ -5,6 +5,12 @@ import SwiftUI
   var refreshDelay: @Sendable () async -> Void = {
     try? await Task.sleep(for: .milliseconds(Int.random(in: 1200...2000)))
   }
+  var detectRunningCLI: @Sendable (String) async -> [RunningCLISession] = { target in
+    await CLISessionMonitor.detectConflicting(targetEmail: target)
+  }
+  var terminateCLI: @Sendable ([Int32]) async -> Set<Int32> = { pids in
+    await CLISessionMonitor.terminate(pids)
+  }
   private let cacheURL: URL?
   private var queue: [Account] = []
   private var queueTask: Task<Void, Never>?
@@ -17,6 +23,8 @@ import SwiftUI
   var listing = false
   var login: Task<Void, Never>?
   var error: ModelError?
+  var cliWarningSessions: [RunningCLISession] = []
+  var terminatingPIDs: Set<Int32> = []
 
   var minutes = (UserDefaults.standard.object(forKey: "interval") as? Int) ?? 15 {
     didSet {
@@ -168,17 +176,50 @@ import SwiftUI
   func select(_ a: Account) {
     guard !listing, switching == nil, !busy.contains(a.id) else { return }
     switching = a.id
+    cliWarningSessions = []
     queue.removeAll { $0.id == a.id }
     Task {
       do {
         _ = try await run(["use", a.email])
         switching = nil
         await sync()
-        if active?.id != a.id { self.error = .switchUnconfirmed }
+        if active?.id != a.id {
+          self.error = .switchUnconfirmed
+        } else {
+          let sessions = await detectRunningCLI(a.email)
+          if active?.id == a.id {
+            self.cliWarningSessions = sessions
+          }
+        }
       } catch {
         switching = nil
         self.error = .switchFailed
       }
+    }
+  }
+
+  func dismissCLIWarning() {
+    cliWarningSessions = []
+  }
+
+  func terminateCLISession(_ session: RunningCLISession) {
+    guard !terminatingPIDs.contains(session.pid) else { return }
+    terminatingPIDs.insert(session.pid)
+    Task {
+      let stopped = await terminateCLI([session.pid])
+      terminatingPIDs.remove(session.pid)
+      cliWarningSessions.removeAll { stopped.contains($0.pid) }
+    }
+  }
+
+  func terminateAllCLISessions() {
+    let pids = cliWarningSessions.map(\.pid).filter { !terminatingPIDs.contains($0) }
+    guard !pids.isEmpty else { return }
+    terminatingPIDs.formUnion(pids)
+    Task {
+      let stopped = await terminateCLI(pids)
+      terminatingPIDs.subtract(pids)
+      cliWarningSessions.removeAll { stopped.contains($0.pid) }
     }
   }
 }

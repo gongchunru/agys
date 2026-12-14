@@ -213,6 +213,7 @@ extension CoreTests {
     m.accounts = Account.parse(Data(first.utf8))
     for a in m.accounts { m.schedule[a.id] = Schedule(attempted: Date()) }
     var calls: [[String]] = []
+    m.detectRunningCLI = { _ in [] }
     m.run = { args in
       calls.append(args)
       return Data(second.utf8)
@@ -377,5 +378,129 @@ extension CoreTests {
     XCTAssertEqual(en.bucketTooltip("5h", nil), "5h · No data")
     XCTAssertEqual(zh.errorText(.cliNotFound).contains("AGYS_CLI"), true)
     XCTAssertEqual(en.errorText(.cliNotFound).contains("AGYS_CLI"), true)
+    XCTAssertTrue(zh.cliWarningTitle(2).contains("2"))
+    XCTAssertTrue(en.cliWarningTitle(1).contains("1 running agy CLI session"))
+    XCTAssertTrue(en.cliWarningTitle(3).contains("3 running agy CLI sessions"))
+  }
+
+  func testCLISessionMonitorParseAndFilter() {
+    let ps = """
+      21027     1 ??       Mon Dec 14 18:18:35 2026 /Users/demo/Applications/agys.app/Contents/MacOS/agys
+      21457 74122 ??       Sat Dec 12 18:31:58 2026 /Applications/Gemini.app/Contents/Helpers/agy --hub --hub-port=53509
+      34671 81827 ttys001  Mon Dec 14 15:52:01 2026 agyx run other@example.org -i task
+      34675 34671 ttys001  Mon Dec 14 15:52:02 2026 agy -i task
+      34873   397 ttys002  Mon Dec 14 15:52:11 2026 agyx run target@example.org -i task
+      34879 34873 ttys002  Mon Dec 14 15:52:11 2026 agy -i task
+      29406 27244 ttys023  Thu Dec 10 19:10:37 2026 agy --conversation=abc-123
+      85171 27247 ttys011  Sun Dec 13 01:56:40 2026 /Users/demo/.local/bin/agy
+      90001   500 ttys005  Mon Dec 14 18:00:00 2026 python3 run.py agy
+      99999   500 ??       Mon Dec 14 18:10:00 2026 agy
+      """
+    let sessions = CLISessionMonitor.parse(
+      ps,
+      targetEmail: "Target@Example.org",
+      knownEmailsByPID: [34675: "other@example.org", 34879: "target@example.org"],
+      knownEmailsByPPID: [34671: "other@example.org", 34873: "target@example.org"],
+      selfPID: 99999
+    )
+    // 排除 agys、Gemini.app --hub、agyx、python3、selfPID(99999) 和已确认为目标账号的 34879
+    XCTAssertEqual(sessions.map(\.pid), [29406, 85171, 34675])
+    XCTAssertEqual(sessions[0].tty, "ttys023")
+    XCTAssertNil(sessions[0].email)
+    XCTAssertEqual(sessions[2].email, "other@example.org")
+    XCTAssertNotNil(sessions[0].startedAt)
+  }
+
+  @MainActor func testSelectTriggersCLIWarningAndTermination() async throws {
+    let m = Model(cacheURL: nil)
+    let first = "* 1  a@example.org\n  2  b@example.org"
+    let second = "  1  a@example.org\n* 2  b@example.org"
+    m.accounts = Account.parse(Data(first.utf8))
+    for a in m.accounts { m.schedule[a.id] = Schedule(attempted: Date()) }
+
+    let s1 = RunningCLISession(
+      pid: 1001, ppid: 500, tty: "ttys011",
+      startedAt: Date(timeIntervalSinceNow: -86400), email: nil)
+    let s2 = RunningCLISession(
+      pid: 1002, ppid: 501, tty: "ttys023",
+      startedAt: Date(timeIntervalSinceNow: -3600), email: "a@example.org")
+    var detectedTarget: String?
+    m.detectRunningCLI = { target in
+      await MainActor.run { detectedTarget = target }
+      return [s1, s2]
+    }
+    var terminatedBatches: [[Int32]] = []
+    m.terminateCLI = { pids in
+      await MainActor.run { terminatedBatches.append(pids) }
+      return Set(pids)
+    }
+    m.run = { _ in Data(second.utf8) }
+
+    m.select(m.accounts[1])
+    for _ in 0..<100 where m.switching != nil || m.listing || m.cliWarningSessions.isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(detectedTarget, "b@example.org")
+    XCTAssertEqual(m.cliWarningSessions, [s1, s2])
+
+    m.terminateCLISession(s1)
+    for _ in 0..<100 where !m.terminatingPIDs.isEmpty || m.cliWarningSessions.count == 2 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(m.cliWarningSessions, [s2])
+
+    m.terminateAllCLISessions()
+    for _ in 0..<100 where !m.terminatingPIDs.isEmpty || !m.cliWarningSessions.isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertTrue(m.cliWarningSessions.isEmpty)
+    XCTAssertEqual(terminatedBatches, [[1001], [1002]])
+  }
+
+  @MainActor func testCLIWarningBannerRender() throws {
+    let m = Model(cacheURL: nil)
+    m.accounts = [
+      Account(number: 1, email: "alpha@example.org", alias: "Alpha", active: true),
+      Account(number: 2, email: "beta@example.org", alias: "Beta", active: false),
+    ]
+    let base = String(decoding: fixture, as: UTF8.self)
+    for a in m.accounts {
+      m.quotas[a.id] = try Quota.read(
+        Data(base.replacingOccurrences(of: "a@example.org", with: a.email).utf8),
+        email: a.email)
+    }
+    m.cliWarningSessions = [
+      RunningCLISession(
+        pid: 29406, ppid: 27244, tty: "ttys023",
+        startedAt: Date(timeIntervalSinceNow: -3 * 86400), email: nil),
+      RunningCLISession(
+        pid: 85171, ppid: 27247, tty: "ttys011",
+        startedAt: Date(timeIntervalSinceNow: -17 * 3600), email: "ultra@example.org"),
+    ]
+
+    let prefs = UserDefaults(suiteName: UUID().uuidString)!
+    prefs.set(true, forKey: "compact")
+    prefs.set(true, forKey: "rings")
+    prefs.set(true, forKey: "mail")
+    prefs.set(AppLanguage.zh.rawValue, forKey: "language")
+
+    for (expanded, lang, name) in [
+      (false, AppLanguage.zh.rawValue, "agys-cli-warn-collapsed-zh.png"),
+      (true, AppLanguage.zh.rawValue, "agys-cli-warn-expanded-zh.png"),
+      (true, AppLanguage.en.rawValue, "agys-cli-warn-expanded-en.png"),
+    ] {
+      prefs.set(lang, forKey: "language")
+      let renderer = ImageRenderer(
+        content: Panel(model: m, initialCLIWarningExpanded: expanded)
+          .defaultAppStorage(prefs)
+          .background(.background)
+          .environment(\.colorScheme, .dark))
+      renderer.scale = 2
+      let rep = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+      XCTAssertEqual(rep.pixelsWide, 1000)
+      try rep.representation(using: .png, properties: [:])?.write(
+        to: URL(fileURLWithPath: NSTemporaryDirectory() + name))
+      print(NSTemporaryDirectory() + name)
+    }
   }
 }
