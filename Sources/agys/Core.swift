@@ -50,8 +50,8 @@ struct Bucket: Decodable, Identifiable, Sendable {
   var percent: Int { Int((min(1, max(0, remainingFraction)) * 100).rounded()) }
   var title: String {
     switch window.lowercased() {
-    case "weekly": return "每周"
-    case "5h": return "5 小时"
+    case "weekly": return "7d"
+    case "5h": return "5h"
     default:
       if let displayName, !displayName.isEmpty { return displayName }
       return window

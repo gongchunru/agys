@@ -11,6 +11,8 @@ final class CoreTests: XCTestCase {
     let q = try Quota.read(fixture, email: "a@example.org")
     XCTAssertEqual(q.minPercent, 42)
     XCTAssertEqual(q.week?.percent, 83)
+    XCTAssertEqual(q.week?.title, "7d")
+    XCTAssertEqual(q.hours?.title, "5h")
     XCTAssertNotNil(q.hours?.reset)
     XCTAssertEqual(q.groups.map(\.name), ["Gemini", "Claude/GPT"])
     XCTAssertEqual(q.groups.first?.buckets.map(\.window), ["weekly", "5h"])

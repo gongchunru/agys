@@ -591,10 +591,10 @@ struct Row: View {
           if !expanded {
             HStack(spacing: rings ? 10 : 8) {
               if rings {
-                ringSlot("周", q?.week)
+                ringSlot("7d", q?.week)
                 ringSlot("5h", q?.hours)
               } else {
-                metricSlot("周", labelWidth: 14, q?.week)
+                metricSlot("7d", labelWidth: 16, q?.week)
                 metricSlot("5h", labelWidth: 16, q?.hours)
               }
             }.fixedSize()
