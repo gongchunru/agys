@@ -79,7 +79,7 @@ final class CoreTests: XCTestCase {
     XCTAssertFalse(s.due(active: true, minutes: 15, now: now))
   }
   @MainActor func testPreview() async throws {
-    let m = Model()
+    let m = Model(cacheURL: nil)
     let tiers = ["Google AI Ultra", "Google AI Pro", "Antigravity Starter Quota"]
     let emails = ["alpha.work@example.org", "longusername14@example.org", "backup03@example.org"]
     for i in 1...3 {
@@ -99,6 +99,7 @@ final class CoreTests: XCTestCase {
       }
     }
     let prefs = UserDefaults(suiteName: UUID().uuidString)!
+    prefs.set("zh", forKey: "language")
     for compact in [true, false] {
       prefs.set(compact, forKey: "compact")
       for dark in [false, true] {
@@ -143,6 +144,18 @@ final class CoreTests: XCTestCase {
       to: URL(fileURLWithPath: NSTemporaryDirectory() + "agys-rings-compact-dark.png"))
     print(NSTemporaryDirectory() + "agys-rings-compact-dark.png")
 
+    prefs.set("en", forKey: "language")
+    let enRenderer = ImageRenderer(
+      content: Panel(model: m).defaultAppStorage(prefs)
+        .background(.background).environment(\.colorScheme, .dark))
+    enRenderer.scale = 2
+    let enBitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(enRenderer.cgImage))
+    XCTAssertEqual(enBitmap.pixelsWide, 1000)
+    try enBitmap.representation(using: .png, properties: [:])?.write(
+      to: URL(fileURLWithPath: NSTemporaryDirectory() + "agys-rings-en-dark.png"))
+    print(NSTemporaryDirectory() + "agys-rings-en-dark.png")
+    prefs.set("zh", forKey: "language")
+
     prefs.set(false, forKey: "rings")
     let expandedRenderer = ImageRenderer(
       content: Panel(model: m, initialExpanded: [emails[0]]).defaultAppStorage(prefs)
@@ -168,7 +181,7 @@ final class CoreTests: XCTestCase {
 
 extension CoreTests {
   @MainActor func testOneAccount() async throws {
-    let m = Model()
+    let m = Model(cacheURL: nil)
     var calls: [[String]] = []
     let data = fixture
     m.run = { args in
@@ -194,7 +207,7 @@ extension CoreTests {
     XCTAssertEqual(q.minPercent, 38)
   }
   @MainActor func testSelectWithoutTouchingLogin() async throws {
-    let m = Model()
+    let m = Model(cacheURL: nil)
     let first = "* 1  a@example.org\n  2  b@example.org"
     let second = "  1  a@example.org\n* 2  b@example.org"
     m.accounts = Account.parse(Data(first.utf8))
@@ -215,7 +228,7 @@ extension CoreTests {
 
 extension CoreTests {
   @MainActor func testSixAccountMenuHeight() async {
-    let m = Model()
+    let m = Model(cacheURL: nil)
     m.accounts = (1...6).map {
       Account(number: $0, email: "demo\($0)@example.org", alias: "Demo \($0)", active: $0 == 1)
     }
@@ -286,7 +299,7 @@ extension CoreTests {
     XCTAssertEqual(fallback.width, 500, accuracy: 0.01)
   }
   @MainActor func testHostingControllerMeasuresFullSixAccountHeight() {
-    let m = Model()
+    let m = Model(cacheURL: nil)
     m.accounts = (1...6).map {
       Account(number: $0, email: "demo\($0)@example.org", alias: "", active: $0 == 1)
     }
@@ -303,5 +316,66 @@ extension CoreTests {
     XCTAssertEqual(measured.width, StatusBarController.panelWidth, accuracy: 1)
     XCTAssertGreaterThan(
       measured.height, 400, "must fit header + 6 accounts + footer without clipping")
+  }
+  @MainActor func testCachePersistenceAndAvoidsImmediateRefetch() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let file = dir.appendingPathComponent("cache.json")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let q = try Quota.read(fixture, email: "a@example.org")
+    let acc = Account(number: 1, email: "a@example.org", alias: "Work", active: true)
+    QuotaCache.save(QuotaCache.Snapshot(accounts: [acc], quotas: [acc.id: q], savedAt: Date()), to: file)
+
+    let m = Model(cacheURL: file)
+    XCTAssertEqual(m.accounts.count, 1)
+    XCTAssertEqual(m.quotas["a@example.org"]?.minPercent, 42)
+    XCTAssertEqual(m.quotas["a@example.org"]?.groups.count, 2)
+    // Restored attempted timestamp prevents immediate refetch within refresh interval.
+    XCTAssertFalse((m.schedule["a@example.org"] ?? Schedule()).due(active: true, minutes: 15))
+  }
+  @MainActor func testStaggeredSerialRefreshQueue() async throws {
+    let m = Model(cacheURL: nil)
+    m.accounts = [
+      Account(number: 1, email: "a@example.org", alias: "", active: false),
+      Account(number: 2, email: "b@example.org", alias: "", active: true),
+      Account(number: 3, email: "c@example.org", alias: "", active: false),
+    ]
+    var inFlight = 0
+    var maxInFlight = 0
+    var order: [String] = []
+    var delays = 0
+    m.refreshDelay = {
+      await MainActor.run { delays += 1 }
+      try? await Task.sleep(for: .milliseconds(5))
+    }
+    let base = String(decoding: fixture, as: UTF8.self)
+    m.run = { args in
+      inFlight += 1
+      maxInFlight = max(maxInFlight, inFlight)
+      let email = args[1]
+      order.append(email)
+      try await Task.sleep(for: .milliseconds(10))
+      inFlight -= 1
+      return Data(base.replacingOccurrences(of: "a@example.org", with: email).utf8)
+    }
+    m.refreshDue(all: true)
+    for _ in 0..<200 where order.count < 3 || !m.busy.isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(maxInFlight, 1, "queue must refresh strictly serially")
+    XCTAssertEqual(order, ["b@example.org", "a@example.org", "c@example.org"])
+    XCTAssertEqual(delays, 2, "must stagger between accounts after the first one")
+  }
+  func testL10nAndResetTooltip() throws {
+    let future = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3 * 3600 + 20 * 60))
+    let b = Bucket(bucketId: "g-5h", displayName: nil, window: "5h", remainingFraction: 0.62, resetTime: future)
+    let zh = L10n(en: false)
+    let en = L10n(en: true)
+    XCTAssertTrue(zh.bucketTooltip("5h", b).contains("后重置"))
+    XCTAssertTrue(en.bucketTooltip("5h", b).contains("Resets in"))
+    XCTAssertEqual(zh.bucketTooltip("5h", nil), "5h 暂无数据")
+    XCTAssertEqual(en.bucketTooltip("5h", nil), "5h · No data")
+    XCTAssertEqual(zh.errorText(.cliNotFound).contains("AGYS_CLI"), true)
+    XCTAssertEqual(en.errorText(.cliNotFound).contains("AGYS_CLI"), true)
   }
 }

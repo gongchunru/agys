@@ -2,6 +2,13 @@ import SwiftUI
 
 @MainActor @Observable final class Model {
   var run: @MainActor ([String]) async throws -> Data = { try await Backend.run($0) }
+  var refreshDelay: @Sendable () async -> Void = {
+    try? await Task.sleep(for: .milliseconds(Int.random(in: 1200...2000)))
+  }
+  private let cacheURL: URL?
+  private var queue: [Account] = []
+  private var queueTask: Task<Void, Never>?
+
   var accounts: [Account] = []
   var quotas: [String: Quota] = [:]
   var schedule: [String: Schedule] = [:]
@@ -9,6 +16,37 @@ import SwiftUI
   var switching: String?
   var listing = false
   var login: Task<Void, Never>?
+  var error: ModelError?
+
+  var minutes = (UserDefaults.standard.object(forKey: "interval") as? Int) ?? 15 {
+    didSet {
+      UserDefaults.standard.set(minutes, forKey: "interval")
+      refreshDue()
+    }
+  }
+
+  var active: Account? { accounts.first(where: \.active) }
+  var ordered: [Account] { accounts.filter(\.active) + accounts.filter { !$0.active } }
+
+  init(cacheURL: URL? = QuotaCache.defaultURL) {
+    self.cacheURL = cacheURL
+    if let cacheURL, let snap = QuotaCache.load(from: cacheURL) {
+      accounts = snap.accounts
+      quotas = snap.quotas
+      for (id, quota) in snap.quotas {
+        schedule[id] = Schedule(attempted: quota.updated, failures: 0)
+      }
+    }
+  }
+
+  private func persistCache() {
+    guard let cacheURL else { return }
+    let snapshot = QuotaCache.Snapshot(accounts: accounts, quotas: quotas, savedAt: Date())
+    Task.detached(priority: .utility) {
+      QuotaCache.save(snapshot, to: cacheURL)
+    }
+  }
+
   func add() {
     guard login == nil else { return }
     login = Task {
@@ -18,12 +56,13 @@ import SwiftUI
         try Task.checkCancellation()
         await sync()
       } catch Failure.cliNotFound {
-        self.error = "未找到 agyx CLI，请先安装 agyx 或设置 AGYS_CLI"
+        self.error = .cliNotFound
       } catch {
-        if !Task.isCancelled { self.error = "登录未完成，请重试" }
+        if !Task.isCancelled { self.error = .loginIncomplete }
       }
     }
   }
+
   func manage(_ action: [String]) {
     guard !listing, switching == nil, login == nil, busy.isEmpty else { return }
     listing = true
@@ -33,73 +72,112 @@ import SwiftUI
         if action.first == "rm", action.count > 1 {
           quotas[action[1]] = nil
           schedule[action[1]] = nil
+          queue.removeAll { $0.id == action[1] }
         }
         listing = false
         await sync()
       } catch Failure.cliNotFound {
         listing = false
-        self.error = "未找到 agyx CLI，请先安装 agyx 或设置 AGYS_CLI"
+        self.error = .cliNotFound
       } catch {
         listing = false
-        self.error = "操作失败，请检查当前登录状态"
+        self.error = .actionFailed
       }
     }
   }
-  var error: String?
-  var minutes = (UserDefaults.standard.object(forKey: "interval") as? Int) ?? 15 {
-    didSet {
-      UserDefaults.standard.set(minutes, forKey: "interval")
-      refreshDue()
-    }
-  }
-  var active: Account? { accounts.first(where: \.active) }
-  var ordered: [Account] { accounts.filter(\.active) + accounts.filter { !$0.active } }
+
   func sync(all: Bool = false) async {
     guard !listing, switching == nil else { return }
     listing = true
     defer { listing = false }
     do {
-      accounts = Account.parse(try await run(["ls"]))
+      let parsed = Account.parse(try await run(["ls"]))
+      accounts = parsed
+      let valid = Set(parsed.map(\.id))
+      quotas = quotas.filter { valid.contains($0.key) }
+      schedule = schedule.filter { valid.contains($0.key) }
+      queue.removeAll { !valid.contains($0.id) }
       self.error = nil
+      persistCache()
       refreshDue(all: all)
     } catch Failure.cliNotFound {
-      self.error = "未找到 agyx CLI，请先安装 agyx 或设置 AGYS_CLI"
+      self.error = .cliNotFound
     } catch {
-      self.error = "无法读取账号列表，请检查 agyx CLI"
+      self.error = .listFailed
     }
   }
+
   func refreshDue(all: Bool = false) {
-    for a in ordered
-    where all || (schedule[a.id] ?? Schedule()).due(active: a.active, minutes: minutes) {
-      refresh(a)
+    let dueAccounts = ordered.filter { a in
+      all || (schedule[a.id] ?? Schedule()).due(active: a.active, minutes: minutes)
     }
-  }
-  func refresh(_ a: Account) {
-    guard switching != a.id, busy.insert(a.id).inserted else { return }
-    Task {
-      defer {
-        busy.remove(a.id)
-        schedule[a.id, default: Schedule()].attempted = Date()
+    guard !dueAccounts.isEmpty else { return }
+    for a in dueAccounts {
+      if !busy.contains(a.id), !queue.contains(where: { $0.id == a.id }) {
+        queue.append(a)
       }
-      do {
-        let data = try await run(["usage", a.email, "--json"])
-        quotas[a.id] = try Quota.read(data, email: a.email)
-        schedule[a.id, default: Schedule()].failures = 0
-      } catch { schedule[a.id, default: Schedule()].failures += 1 }
+    }
+    startQueueIfNeeded()
+  }
+
+  private func startQueueIfNeeded() {
+    guard queueTask == nil else { return }
+    queueTask = Task {
+      defer { queueTask = nil }
+      var fetchedAny = false
+      while !Task.isCancelled, !queue.isEmpty {
+        let next = queue.removeFirst()
+        if switching == next.id || busy.contains(next.id) { continue }
+        if fetchedAny {
+          await refreshDelay()
+          if Task.isCancelled { break }
+        }
+        fetchedAny = true
+        await fetchQuota(for: next)
+      }
     }
   }
+
+  func refresh(_ a: Account) {
+    guard switching != a.id else { return }
+    queue.removeAll { $0.id == a.id }
+    guard busy.insert(a.id).inserted else { return }
+    Task {
+      await fetchQuota(for: a, alreadyBusy: true)
+    }
+  }
+
+  private func fetchQuota(for a: Account, alreadyBusy: Bool = false) async {
+    if !alreadyBusy {
+      guard switching != a.id, busy.insert(a.id).inserted else { return }
+    }
+    defer {
+      busy.remove(a.id)
+      schedule[a.id, default: Schedule()].attempted = Date()
+    }
+    do {
+      let data = try await run(["usage", a.email, "--json"])
+      quotas[a.id] = try Quota.read(data, email: a.email)
+      schedule[a.id, default: Schedule()].failures = 0
+      persistCache()
+    } catch {
+      schedule[a.id, default: Schedule()].failures += 1
+    }
+  }
+
   func select(_ a: Account) {
     guard !listing, switching == nil, !busy.contains(a.id) else { return }
     switching = a.id
+    queue.removeAll { $0.id == a.id }
     Task {
       do {
         _ = try await run(["use", a.email])
         switching = nil
         await sync()
-        if active?.id != a.id { self.error = "未确认切换，请重新读取账号" }
+        if active?.id != a.id { self.error = .switchUnconfirmed }
       } catch {
         switching = nil
-        self.error = "切换失败，请检查账号登录状态"
+        self.error = .switchFailed
       }
     }
   }

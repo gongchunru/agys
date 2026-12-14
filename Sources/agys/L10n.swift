@@ -1,0 +1,176 @@
+import Foundation
+
+enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
+  case system
+  case zh
+  case en
+
+  var id: String { rawValue }
+
+  var isEnglish: Bool {
+    switch self {
+    case .en: return true
+    case .zh: return false
+    case .system:
+      let preferred = Locale.preferredLanguages.first?.lowercased() ?? "en"
+      return !preferred.hasPrefix("zh")
+    }
+  }
+}
+
+enum ModelError: Equatable, Sendable {
+  case cliNotFound
+  case listFailed
+  case loginIncomplete
+  case actionFailed
+  case switchUnconfirmed
+  case switchFailed
+}
+
+struct L10n: Sendable {
+  let en: Bool
+
+  init(language: String) {
+    let parsed = AppLanguage(rawValue: language) ?? .system
+    self.en = parsed.isEnglish
+  }
+
+  init(en: Bool) { self.en = en }
+
+  func subtitle(count: Int) -> String {
+    en
+      ? "Gemini Quota · \(count) \(count == 1 ? "account" : "accounts")"
+      : "Gemini 剩余额度 · \(count) 个账号"
+  }
+
+  var tipShowPlain: String { en ? "Show names & emails" : "显示账号和名字" }
+  var tipMaskPrivacy: String { en ? "Mask names & emails" : "打码账号和名字" }
+  var tipSwitchToNumbers: String { en ? "Switch to numeric view" : "切换为数字展示" }
+  var tipSwitchToRings: String { en ? "Switch to ring view" : "切换为圆环展示" }
+  var tipExpandAll: String { en ? "Expand all accounts" : "全部展开" }
+  var tipCompactList: String { en ? "Switch to compact list" : "切换为简洁列表" }
+  var tipRefreshAll: String { en ? "Refresh all accounts" : "刷新全部" }
+  var tipEditNickname: String { en ? "Edit local nickname" : "设置本地昵称" }
+  var tipRefreshOne: String { en ? "Refresh this account" : "仅刷新此账号" }
+  var tipRefreshFailed: String {
+    en ? "Refresh failed; showing cached data" : "刷新失败，保留上次结果"
+  }
+  var tipCollapseDetails: String { en ? "Collapse details" : "收起详细额度" }
+  var tipExpandDetails: String { en ? "Expand quota details" : "展开查看各项额度" }
+
+  var menuAddAccount: String { en ? "Add Google Account…" : "添加 Google 账号…" }
+  var menuImportCurrent: String { en ? "Import Current agy Account" : "导入 agy 当前登录账号" }
+  var menuRemoveSpare: String { en ? "Remove Spare Account" : "移除备用账号" }
+  var menuPrivacyMask: String { en ? "Mask Names & Emails" : "打码账号和名字" }
+  var menuRingMode: String { en ? "Ring Quota Style" : "圆环展示额度" }
+  var menuShowName: String { en ? "Show Account Name" : "显示账号名" }
+  var menuShowEmail: String { en ? "Show Full Email" : "显示邮箱（完整）" }
+  var menuAutoRefresh: String { en ? "Auto Refresh" : "自动刷新" }
+  var menuManualOnly: String { en ? "Manual Only" : "仅手动" }
+  var menuLanguage: String { en ? "Language" : "语言 / Language" }
+  var langSystem: String { en ? "Follow System" : "跟随系统" }
+  var menuQuit: String { en ? "Quit agys" : "退出 agys" }
+
+  func menuInterval(_ n: Int) -> String {
+    let other = max(60, n * 4)
+    return en ? "Active \(n)m · Others \(other)m" : "当前 \(n) 分钟 · 其他 \(other) 分钟"
+  }
+
+  func footerSchedule(_ minutes: Int) -> String {
+    if minutes == 0 { return en ? "Manual refresh only" : "仅手动刷新" }
+    return menuInterval(minutes)
+  }
+
+  var footerHint: String { en ? "Menu bar shows lowest Gemini" : "菜单栏显示 Gemini 最低值" }
+  var waitingLogin: String { en ? "Waiting for browser sign-in…" : "等待浏览器登录…" }
+  var cancel: String { en ? "Cancel" : "取消" }
+  var remove: String { en ? "Remove" : "移除" }
+  var save: String { en ? "Save" : "保存" }
+  var loadingAccounts: String { en ? "Loading accounts…" : "正在读取账号…" }
+  var emptyAccounts: String {
+    en ? "Add a Google account from the menu" : "请从右上角菜单添加 Google 账号"
+  }
+  var activeBadge: String { en ? "Active" : "当前" }
+  var switchAction: String { en ? "Switch" : "切换" }
+  var switchingAction: String { en ? "…" : "切换中" }
+  var loadingDetails: String { en ? "Loading quota details…" : "正在读取详细额度…" }
+  var noDetailsYet: String {
+    en ? "No quota details yet. Click refresh." : "暂无详细额度，点击刷新获取"
+  }
+  var refreshFailed: String { en ? "Refresh failed" : "刷新失败" }
+  var lastUpdated: String { en ? "Updated" : "上次更新" }
+  var editNickname: String { en ? "Nickname" : "编辑昵称" }
+  var nicknameTitle: String { en ? "Local Nickname" : "本地昵称" }
+  var nicknamePlaceholder: String { en ? "Leave empty for default" : "留空恢复默认" }
+  func accountNumber(_ n: Int) -> String { en ? "Account #\(n)" : "账号 #\(n)" }
+  func removeConfirmTitle(_ n: Int) -> String { en ? "Remove Account #\(n)?" : "移除账号 #\(n)？" }
+  var removeConfirmMessage: String {
+    en
+      ? "Removes only the local login entry; your Google account is unaffected."
+      : "仅移除本地登录记录，不会注销 Google 账号。"
+  }
+
+  func errorText(_ error: ModelError) -> String {
+    switch error {
+    case .cliNotFound:
+      return en
+        ? "agyx CLI not found. Install agyx or set AGYS_CLI."
+        : "未找到 agyx CLI，请先安装 agyx 或设置 AGYS_CLI"
+    case .listFailed:
+      return en ? "Failed to read accounts from agyx CLI" : "无法读取账号列表，请检查 agyx CLI"
+    case .loginIncomplete:
+      return en ? "Sign-in was not completed. Please try again." : "登录未完成，请重试"
+    case .actionFailed:
+      return en ? "Operation failed. Check current sign-in status." : "操作失败，请检查当前登录状态"
+    case .switchUnconfirmed:
+      return en ? "Switch not confirmed. Refresh accounts." : "未确认切换，请重新读取账号"
+    case .switchFailed:
+      return en ? "Switch failed. Check account sign-in." : "切换失败，请检查账号登录状态"
+    }
+  }
+
+  func countdown(_ bucket: Bucket, now: Date = Date()) -> String? {
+    guard let reset = bucket.reset else { return nil }
+    let secs = Int(reset.timeIntervalSince(now).rounded())
+    guard secs > 0 else { return nil }
+    if secs < 60 { return en ? "<1m" : "<1分" }
+    let mins = (secs + 30) / 60
+    let d = mins / 1440
+    let h = (mins % 1440) / 60
+    let m = mins % 60
+    if d > 0 { return en ? "\(d)d \(h)h" : "\(d)天 \(h)时" }
+    if h > 0 { return en ? "\(h)h \(m)m" : "\(h)时 \(m)分" }
+    return en ? "\(m)m" : "\(m)分"
+  }
+
+  func resetBadge(_ bucket: Bucket, now: Date = Date()) -> String {
+    if bucket.percent == 100 && bucket.reset == nil { return en ? "Full" : "已满" }
+    if let cd = countdown(bucket, now: now) {
+      return en ? "Resets in \(cd)" : "\(cd)后重置"
+    }
+    if let reset = bucket.reset {
+      let formatted = reset.formatted(.dateTime.month(.twoDigits).day().hour().minute())
+      return en ? "Resets \(formatted)" : "重置 \(formatted)"
+    }
+    return bucket.percent == 100 ? (en ? "Full" : "已满") : "—"
+  }
+
+  func bucketTooltip(_ label: String, _ bucket: Bucket?, now: Date = Date()) -> String {
+    guard let bucket else {
+      return en ? "\(label) · No data" : "\(label) 暂无数据"
+    }
+    let header = en ? "\(label) \(bucket.percent)% left" : "\(label) 剩余 \(bucket.percent)%"
+    if let cd = countdown(bucket, now: now), let reset = bucket.reset {
+      let at = reset.formatted(.dateTime.month(.twoDigits).day().hour().minute())
+      return en ? "\(header) · Resets in \(cd) (\(at))" : "\(header) · \(cd)后重置 (\(at))"
+    }
+    if let reset = bucket.reset {
+      let at = reset.formatted(.dateTime.month(.twoDigits).day().hour().minute())
+      return en ? "\(header) · Resets \(at)" : "\(header) · 重置于 \(at)"
+    }
+    if bucket.percent == 100 {
+      return en ? "\(header) · Full" : "\(header) · 额度已满"
+    }
+    return en ? "\(header) · Reset time unknown" : "\(header) · 重置时间未知"
+  }
+}

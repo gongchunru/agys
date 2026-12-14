@@ -358,12 +358,15 @@ struct Panel: View {
   @AppStorage("mail") var mail = false
   @AppStorage("privacy") var privacy = false
   @AppStorage("rings") var rings = false
+  @AppStorage("language") var language = AppLanguage.system.rawValue
   @State var editing: Account?
   @State var nickname = ""
   @State var removing: Account?
   @State var confirm = false
   @State var showingEditor = false
+  @State var hoveredHint: String?
   @State var toggled: Set<String>
+  var l10n: L10n { L10n(language: language) }
   init(model: Model, initialExpanded: Set<String> = []) {
     self.model = model
     _toggled = State(initialValue: initialExpanded)
@@ -382,13 +385,13 @@ struct Panel: View {
     return saved.isEmpty ? a.name : saved
   }
   var body: some View {
+    let t = l10n
     VStack(spacing: 12) {
       HStack(spacing: 10) {
         Image(systemName: "sparkles").font(.title2).foregroundStyle(.blue)
         VStack(alignment: .leading) {
           Text("agys").font(.title3.bold())
-          Text("Gemini 剩余额度 · \(model.accounts.count) 个账号").font(.caption).foregroundStyle(
-            .secondary)
+          Text(t.subtitle(count: model.accounts.count)).font(.caption).foregroundStyle(.secondary)
         }
         Spacer()
         Button {
@@ -398,7 +401,7 @@ struct Panel: View {
             .foregroundStyle(privacy ? Color.blue : Color.primary)
             .frame(width: 22, height: 22)
             .contentShape(Rectangle())
-        }.help(privacy ? "显示账号和名字" : "打码账号和名字")
+        }.help(privacy ? t.tipShowPlain : t.tipMaskPrivacy)
         Button {
           rings.toggle()
         } label: {
@@ -416,7 +419,7 @@ struct Panel: View {
           .frame(width: 14, height: 14)
           .frame(width: 22, height: 22)
           .contentShape(Rectangle())
-        }.help(rings ? "切换为数字展示" : "切换为圆环展示")
+        }.help(rings ? t.tipSwitchToNumbers : t.tipSwitchToRings)
         Button {
           compact.toggle()
           toggled.removeAll()
@@ -424,24 +427,24 @@ struct Panel: View {
           Image(systemName: compact ? "rectangle.grid.1x2" : "list.bullet")
             .frame(width: 22, height: 22)
             .contentShape(Rectangle())
-        }.help(compact ? "全部展开" : "切换为简洁列表")
+        }.help(compact ? t.tipExpandAll : t.tipCompactList)
         Button {
           Task { await model.sync(all: true) }
         } label: {
           Image(systemName: "arrow.clockwise")
             .frame(width: 22, height: 22)
             .contentShape(Rectangle())
-        }.disabled(model.listing || model.switching != nil).help("刷新全部")
+        }.disabled(model.listing || model.switching != nil).help(t.tipRefreshAll)
         Menu {
-          Button("添加 Google 账号…") { model.add() }.disabled(model.login != nil || model.listing)
-          Button("导入 agy 当前登录账号") { model.manage(["import"]) }
+          Button(t.menuAddAccount) { model.add() }.disabled(model.login != nil || model.listing)
+          Button(t.menuImportCurrent) { model.manage(["import"]) }
             .disabled(
               model.login != nil || model.listing || !model.busy.isEmpty || model.active != nil
                 || model.switching != nil)
-          Menu("移除备用账号") {
+          Menu(t.menuRemoveSpare) {
             ForEach(model.accounts.filter { !$0.active }) { a in
               let label = privacy ? Mask.name(displayName(for: a)) : displayName(for: a)
-              Button(name ? "#\(a.number) \(label)" : "账号 #\(a.number)") {
+              Button(name ? "#\(a.number) \(label)" : t.accountNumber(a.number)) {
                 removing = a
                 confirm = true
               }
@@ -449,32 +452,37 @@ struct Panel: View {
           }.disabled(
             model.login != nil || model.listing || !model.busy.isEmpty || model.switching != nil)
           Divider()
-          Toggle("打码账号和名字", isOn: $privacy)
-          Toggle("圆环展示额度", isOn: $rings)
-          Toggle("显示账号名", isOn: $name)
-          Toggle("显示邮箱（完整）", isOn: $mail)
-          Picker("自动刷新", selection: $model.minutes) {
-            Text("仅手动").tag(0)
+          Toggle(t.menuPrivacyMask, isOn: $privacy)
+          Toggle(t.menuRingMode, isOn: $rings)
+          Toggle(t.menuShowName, isOn: $name)
+          Toggle(t.menuShowEmail, isOn: $mail)
+          Picker(t.menuAutoRefresh, selection: $model.minutes) {
+            Text(t.menuManualOnly).tag(0)
             ForEach([5, 15, 30, 60], id: \.self) { n in
-              Text("当前 \(n) 分钟 · 其他 \(max(60,n*4)) 分钟").tag(n)
+              Text(t.menuInterval(n)).tag(n)
             }
           }
+          Picker(t.menuLanguage, selection: $language) {
+            Text(t.langSystem).tag(AppLanguage.system.rawValue)
+            Text("简体中文").tag(AppLanguage.zh.rawValue)
+            Text("English").tag(AppLanguage.en.rawValue)
+          }
           Divider()
-          Button("退出 agys") { NSApp.terminate(nil) }.keyboardShortcut("q")
+          Button(t.menuQuit) { NSApp.terminate(nil) }.keyboardShortcut("q")
         } label: {
           Image(systemName: "ellipsis.circle")
         }.menuIndicator(.hidden).fixedSize()
       }.buttonStyle(.plain).font(.system(size: 15))
       if model.login != nil {
         HStack {
-          Text("等待浏览器登录…")
+          Text(t.waitingLogin)
           Spacer()
-          Button("取消") { model.login?.cancel() }
+          Button(t.cancel) { model.login?.cancel() }
         }
       }
-      if let error = model.error { Text(error).foregroundStyle(.orange) }
+      if let error = model.error { Text(t.errorText(error)).foregroundStyle(.orange) }
       if model.accounts.isEmpty && model.error == nil {
-        Text(model.listing ? "正在读取账号…" : "请从右上角菜单添加 Google 账号").padding()
+        Text(model.listing ? t.loadingAccounts : t.emptyAccounts).padding()
       }
       if !model.accounts.isEmpty {
         // MenuBarExtra may initially propose only the header/footer height.
@@ -485,28 +493,34 @@ struct Panel: View {
           ScrollView { rows }.frame(height: limit)
         }.frame(maxHeight: limit)
       }
-      HStack {
-        Text(
-          model.minutes == 0 ? "仅手动刷新" : "当前 \(model.minutes) 分钟 · 其他 \(max(60,model.minutes*4)) 分钟"
-        )
-        Spacer()
-        Text("菜单栏显示 Gemini 最低值")
+      HStack(spacing: 8) {
+        if let hoveredHint {
+          Text(hoveredHint)
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+          Spacer(minLength: 0)
+        } else {
+          Text(t.footerSchedule(model.minutes)).lineLimit(1)
+          Spacer()
+          Text(t.footerHint).lineLimit(1)
+        }
       }.font(.caption).foregroundStyle(.secondary)
     }.padding(15).frame(width: StatusBarController.panelWidth)
       .fixedSize(horizontal: false, vertical: true)
       .focusEffectDisabled()
-      .alert("移除账号 #\(removing?.number ?? 0)？", isPresented: $confirm) {
-        Button("取消", role: .cancel) {}
-        Button("移除", role: .destructive) {
+      .alert(t.removeConfirmTitle(removing?.number ?? 0), isPresented: $confirm) {
+        Button(t.cancel, role: .cancel) {}
+        Button(t.remove, role: .destructive) {
           if let a = removing { model.manage(["rm", a.email]) }
         }
       } message: {
-        Text("仅移除本地登录记录，不会注销 Google 账号。")
+        Text(t.removeConfirmMessage)
       }
-      .alert("本地昵称", isPresented: $showingEditor) {
-        TextField("留空恢复默认", text: $nickname)
-        Button("取消", role: .cancel) {}
-        Button("保存") {
+      .alert(t.nicknameTitle, isPresented: $showingEditor) {
+        TextField(t.nicknamePlaceholder, text: $nickname)
+        Button(t.cancel, role: .cancel) {}
+        Button(t.save) {
           if let a = editing {
             UserDefaults.standard.set(
               nickname.trimmingCharacters(in: .whitespacesAndNewlines), forKey: key(a))
@@ -515,11 +529,13 @@ struct Panel: View {
       }
   }
   var rows: some View {
-    VStack(spacing: 7) {
+    let t = l10n
+    return VStack(spacing: 7) {
       ForEach(model.ordered) { a in
         Row(
           model: model, account: a, expanded: isExpanded(a), name: name, mail: mail,
-          privacy: privacy, rings: rings, nicknameKey: key(a),
+          privacy: privacy, rings: rings, l10n: t, nicknameKey: key(a),
+          onHoverHint: { hint in hoveredHint = hint },
           toggleExpand: { toggleExpand(a) }
         ) { value in
           nickname = value
@@ -539,7 +555,9 @@ struct Row: View {
   let mail: Bool
   let privacy: Bool
   let rings: Bool
+  let l10n: L10n
   let nicknameKey: String
+  let onHoverHint: (String?) -> Void
   let toggleExpand: () -> Void
   let edit: (String) -> Void
   var localName: AppStorage<String> { AppStorage(wrappedValue: "", nicknameKey) }
@@ -563,7 +581,7 @@ struct Row: View {
             a.active ? Color.blue : Color.secondary.opacity(0.14), in: Circle()
           )
           .foregroundStyle(a.active ? Color.white : Color.primary)
-        }.buttonStyle(.plain).help("设置本地昵称")
+        }.buttonStyle(.plain).help(l10n.tipEditNickname)
         HStack(spacing: 7) {
           if name || mail || q?.badge != nil {
             VStack(alignment: .leading, spacing: 2) {
@@ -604,7 +622,7 @@ struct Row: View {
         .onTapGesture(perform: toggleExpand)
         if failed {
           Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).help(
-            "刷新失败，保留上次结果")
+            l10n.tipRefreshFailed)
         }
         Group {
           if model.busy.contains(a.id) {
@@ -615,19 +633,19 @@ struct Row: View {
             } label: {
               Image(systemName: "arrow.clockwise").frame(width: 22, height: 22)
                 .contentShape(Rectangle())
-            }.buttonStyle(.plain).help("仅刷新此账号")
+            }.buttonStyle(.plain).help(l10n.tipRefreshOne)
           }
         }.frame(width: 22, height: 22)
         Group {
           if a.active {
-            Text("当前").foregroundStyle(.blue).fontWeight(.medium)
+            Text(l10n.activeBadge).foregroundStyle(.blue).fontWeight(.medium)
           } else {
-            Button(model.switching == a.id ? "切换中" : "切换") { model.select(a) }.controlSize(
-              .small
-            )
-            .disabled(model.switching != nil || model.listing || model.busy.contains(a.id))
+            Button(model.switching == a.id ? l10n.switchingAction : l10n.switchAction) {
+              model.select(a)
+            }.controlSize(.small)
+              .disabled(model.switching != nil || model.listing || model.busy.contains(a.id))
           }
-        }.frame(width: 48, alignment: .center)
+        }.frame(width: 56, alignment: .center)
         Button(action: toggleExpand) {
           Image(systemName: "chevron.down")
             .font(.system(size: 10.5, weight: .semibold))
@@ -636,7 +654,7 @@ struct Row: View {
             .animation(.easeOut(duration: 0.16), value: expanded)
             .frame(width: 18, height: 22)
             .contentShape(Rectangle())
-        }.buttonStyle(.plain).help(expanded ? "收起详细额度" : "展开查看各项额度")
+        }.buttonStyle(.plain).help(expanded ? l10n.tipCollapseDetails : l10n.tipExpandDetails)
       }
       if expanded {
         Divider().opacity(0.45)
@@ -672,16 +690,16 @@ struct Row: View {
           }
         } else {
           HStack {
-            Text(model.busy.contains(a.id) ? "正在读取详细额度…" : "暂无详细额度，点击刷新获取")
+            Text(model.busy.contains(a.id) ? l10n.loadingDetails : l10n.noDetailsYet)
               .font(.caption).foregroundStyle(.secondary)
             Spacer()
           }
         }
         HStack {
-          Text(failed ? "刷新失败" : "上次更新")
+          Text(failed ? l10n.refreshFailed : l10n.lastUpdated)
           if let q { Text(q.updated, style: .time) } else { Text("—") }
           Spacer()
-          Button("编辑昵称") { edit(nickname) }.buttonStyle(.plain)
+          Button(l10n.editNickname) { edit(nickname) }.buttonStyle(.plain)
         }.font(.caption).foregroundStyle(.secondary)
       }
     }.monospacedDigit().padding(expanded ? 12 : 9)
@@ -690,7 +708,8 @@ struct Row: View {
         in: RoundedRectangle(cornerRadius: 13))
   }
   func metricSlot(_ label: String, labelWidth: CGFloat, _ b: Bucket?) -> some View {
-    HStack(spacing: 3) {
+    let tip = l10n.bucketTooltip(label, b)
+    return HStack(spacing: 3) {
       Text(label)
         .font(.caption)
         .foregroundStyle(.secondary)
@@ -701,51 +720,37 @@ struct Row: View {
         .lineLimit(1)
         .foregroundStyle((b?.percent ?? 100) < 20 ? Color.orange : .primary)
         .frame(width: 42, alignment: .trailing)
-    }.fixedSize()
+    }
+    .fixedSize()
+    .contentShape(Rectangle())
+    .onHover { hovering in onHoverHint(hovering ? tip : nil) }
+    .help(tip)
   }
   func ringSlot(_ label: String, _ b: Bucket?) -> some View {
-    HStack(spacing: 5) {
-      QuotaRing(bucket: b, size: 22, lineWidth: 2.6, tint: .blue)
-      VStack(alignment: .leading, spacing: 0) {
-        Text(label)
-          .font(.system(size: 9.5))
-          .foregroundStyle(.secondary)
-          .lineLimit(1)
-        Text(b.map { "\($0.percent)%" } ?? "—")
-          .font(.system(size: 11.5, weight: .semibold))
-          .foregroundStyle((b?.percent ?? 100) < 20 ? Color.orange : .primary)
-          .lineLimit(1)
-      }
-      .frame(width: 37, alignment: .leading)
+    let tip = l10n.bucketTooltip(label, b)
+    return HStack(spacing: 5) {
+      Text(label)
+        .font(.system(size: 10.5))
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .frame(width: 16, alignment: .trailing)
+      QuotaRing(bucket: b, size: 32, lineWidth: 2.6, tint: .blue)
     }
-    .frame(width: 64, alignment: .leading)
+    .frame(width: 53, alignment: .trailing)
     .fixedSize()
+    .contentShape(Rectangle())
+    .onHover { hovering in onHoverHint(hovering ? tip : nil) }
+    .help(tip)
   }
   func gauge(_ b: Bucket, tint: Color) -> some View {
-    let tip: String = {
-      if let reset = b.reset {
-        return "重置于 " + reset.formatted(.dateTime.month(.twoDigits).day().hour().minute())
-      }
-      return b.percent == 100 ? "额度已满" : "重置时间未知"
-    }()
-    let meta: String = {
-      if b.percent == 100 && b.reset == nil { return "已满" }
-      if let cd = b.countdown() { return cd }
-      if let reset = b.reset {
-        return reset.formatted(.dateTime.month(.twoDigits).day().hour().minute())
-      }
-      return b.percent == 100 ? "已满" : "—"
-    }()
+    let tip = l10n.bucketTooltip(b.title, b)
+    let meta = l10n.resetBadge(b)
     return Group {
       if rings {
         HStack(spacing: 10) {
-          QuotaRing(bucket: b, size: 28, lineWidth: 3.0, tint: tint)
+          QuotaRing(bucket: b, size: 36, lineWidth: 3.0, tint: tint)
           VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 5) {
-              Text(b.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-              Text("\(b.percent)%").font(.caption.weight(.semibold)).foregroundStyle(
-                b.percent < 20 ? Color.orange : .primary)
-            }
+            Text(b.title).font(.caption.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
             Text(meta).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
           }
           Spacer(minLength: 0)
@@ -767,7 +772,10 @@ struct Row: View {
           }.frame(height: 5)
         }
       }
-    }.help(tip)
+    }
+    .contentShape(Rectangle())
+    .onHover { hovering in onHoverHint(hovering ? tip : nil) }
+    .help(tip)
   }
 }
 
@@ -780,7 +788,10 @@ struct QuotaRing: View {
   var body: some View {
     let pct = bucket?.percent
     let frac = pct.map { max(0, min(1, CGFloat($0) / 100)) } ?? 0
-    let color: Color = (pct ?? 100) < 20 ? .orange : tint
+    let low = (pct ?? 100) < 20
+    let color: Color = low ? .orange : tint
+    let valueText = pct.map { "\($0)" } ?? "—"
+    let fontSize = (pct ?? 0) >= 100 ? size * 0.28 : size * 0.33
     ZStack {
       if bucket == nil {
         Circle()
@@ -798,6 +809,11 @@ struct QuotaRing: View {
             .rotationEffect(.degrees(-90))
         }
       }
+      Text(valueText)
+        .font(.system(size: fontSize, weight: .bold, design: .rounded))
+        .foregroundStyle(bucket == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(low ? Color.orange : .primary))
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
     }
     .frame(width: size, height: size)
   }

@@ -1,6 +1,6 @@
 import Foundation
 
-struct Account: Identifiable, Sendable {
+struct Account: Codable, Identifiable, Sendable {
   let number: Int
   let email: String
   let alias: String
@@ -8,7 +8,7 @@ struct Account: Identifiable, Sendable {
   var id: String { email }
   var handle: String {
     let part = email.split(separator: "@", maxSplits: 1).first.map(String.init) ?? ""
-    return part.isEmpty ? "账号 \(number)" : part
+    return part.isEmpty ? "#\(number)" : part
   }
   var name: String { alias.isEmpty ? handle : alias }
   static func parse(_ data: Data) -> [Account] {
@@ -40,7 +40,7 @@ enum Mask {
   }
 }
 
-struct Bucket: Decodable, Identifiable, Sendable {
+struct Bucket: Codable, Identifiable, Sendable {
   let bucketId: String?
   let displayName: String?
   let window: String
@@ -77,7 +77,7 @@ struct Bucket: Decodable, Identifiable, Sendable {
   }
 }
 
-struct QuotaGroupItem: Identifiable, Sendable {
+struct QuotaGroupItem: Codable, Identifiable, Sendable {
   let id: String
   let name: String
   let isGemini: Bool
@@ -135,7 +135,7 @@ enum TierBadge: Equatable, Sendable {
   }
 }
 
-struct Quota: Sendable {
+struct Quota: Codable, Sendable {
   let week: Bucket?
   let hours: Bucket?
   let tier: String?
@@ -187,6 +187,44 @@ struct Quota: Sendable {
     )
     guard q.minPercent != nil else { throw Failure.invalid }
     return q
+  }
+}
+
+enum QuotaCache {
+  struct Snapshot: Codable, Sendable {
+    var accounts: [Account]
+    var quotas: [String: Quota]
+    var savedAt: Date
+  }
+
+  static var defaultURL: URL {
+    let base =
+      FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+      ?? FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent("Library/Application Support")
+    return base.appendingPathComponent("agys/cache.json")
+  }
+
+  static func load(from url: URL) -> Snapshot? {
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    let dec = JSONDecoder()
+    dec.dateDecodingStrategy = .iso8601
+    return try? dec.decode(Snapshot.self, from: data)
+  }
+
+  static func save(_ snapshot: Snapshot, to url: URL) {
+    do {
+      let dir = url.deletingLastPathComponent()
+      try FileManager.default.createDirectory(
+        at: dir, withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+      let enc = JSONEncoder()
+      enc.dateEncodingStrategy = .iso8601
+      enc.outputFormatting = [.sortedKeys]
+      let data = try enc.encode(snapshot)
+      try data.write(to: url, options: .atomic)
+      try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    } catch {}
   }
 }
 
