@@ -12,6 +12,7 @@ import SwiftUI
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
   private var controller: StatusBarController?
   private var refreshTask: Task<Void, Never>?
+  private var pinGuardTask: Task<Void, Never>?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     let model = Model()
@@ -25,10 +26,19 @@ import SwiftUI
         if model.minutes > 0 { await model.sync() }
       }
     }
+    pinGuardTask = Task {
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(10), tolerance: .seconds(2))
+        if model.lockActiveAccount {
+          await model.guardPinnedAccount()
+        }
+      }
+    }
   }
 
   func applicationWillTerminate(_ notification: Notification) {
     refreshTask?.cancel()
+    pinGuardTask?.cancel()
     controller?.stop()
   }
 }
@@ -460,6 +470,8 @@ struct Panel: View {
           Toggle(t.menuRingMode, isOn: $rings)
           Toggle(t.menuShowName, isOn: $name)
           Toggle(t.menuShowEmail, isOn: $mail)
+          Divider()
+          Toggle(t.menuLockActiveAccount, isOn: $model.lockActiveAccount)
           Picker(t.menuAutoRefresh, selection: $model.minutes) {
             Text(t.menuManualOnly).tag(0)
             ForEach([5, 15, 30, 60], id: \.self) { n in
@@ -490,6 +502,7 @@ struct Panel: View {
           sessions: model.cliWarningSessions,
           terminatingPIDs: model.terminatingPIDs,
           privacy: privacy,
+          locked: model.lockActiveAccount,
           l10n: t,
           expanded: $cliWarningExpanded,
           onCloseOne: { model.terminateCLISession($0) },
@@ -522,7 +535,13 @@ struct Panel: View {
         } else {
           Text(t.footerSchedule(model.minutes)).lineLimit(1)
           Spacer()
-          Text(t.footerHint).lineLimit(1)
+          if let restoredAt = model.lastPinRestoredAt {
+            Text(t.footerAutoRestored(restoredAt))
+              .foregroundStyle(.blue)
+              .lineLimit(1)
+          } else {
+            Text(t.footerHint).lineLimit(1)
+          }
         }
       }.font(.caption).foregroundStyle(.secondary)
     }.padding(15).frame(width: StatusBarController.panelWidth)
@@ -660,14 +679,24 @@ struct Row: View {
         }.frame(width: 22, height: 22)
         Group {
           if a.active {
-            Text(l10n.activeBadge).foregroundStyle(.blue).fontWeight(.medium)
+            let locked = model.isPinned(a)
+            HStack(spacing: 3) {
+              if locked {
+                Image(systemName: "lock.fill")
+                  .font(.system(size: 10, weight: .semibold))
+              }
+              Text(l10n.activeBadge).lineLimit(1)
+            }
+            .foregroundStyle(.blue)
+            .fontWeight(.medium)
+            .help(locked ? l10n.tipAccountLocked : "")
           } else {
             Button(model.switching == a.id ? l10n.switchingAction : l10n.switchAction) {
               model.select(a)
             }.controlSize(.small)
               .disabled(model.switching != nil || model.listing || model.busy.contains(a.id))
           }
-        }.frame(width: 56, alignment: .center)
+        }.frame(width: 60, alignment: .center)
         Button(action: toggleExpand) {
           Image(systemName: "chevron.down")
             .font(.system(size: 10.5, weight: .semibold))
@@ -904,6 +933,7 @@ struct CLIWarningBanner: View {
   let sessions: [RunningCLISession]
   let terminatingPIDs: Set<Int32>
   let privacy: Bool
+  let locked: Bool
   let l10n: L10n
   @Binding var expanded: Bool
   let onCloseOne: (RunningCLISession) -> Void
@@ -926,7 +956,7 @@ struct CLIWarningBanner: View {
             .font(.callout.weight(.medium))
             .lineLimit(1)
             .truncationMode(.tail)
-          Text(l10n.cliWarningSubtitle)
+          Text(locked ? l10n.cliWarningSubtitleLocked : l10n.cliWarningSubtitle)
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

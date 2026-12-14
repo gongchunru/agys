@@ -503,4 +503,150 @@ extension CoreTests {
       print(NSTemporaryDirectory() + name)
     }
   }
+
+  @MainActor func testPinGuardAutoRestoresOnUnexpectedOverwrite() async {
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    let listA = "* 1  a@example.org\n  2  b@example.org"
+    let listB = "  1  a@example.org\n* 2  b@example.org"
+    m.accounts = Account.parse(Data(listA.utf8))
+    m.lockActiveAccount = true
+    XCTAssertEqual(m.pinnedEmail, "a@example.org")
+
+    var currentList = listB
+    var calls: [[String]] = []
+    m.pinDebounceDelay = {}
+    m.readExternalPin = { nil }
+    m.run = { args in
+      calls.append(args)
+      if args == ["use", "a@example.org"] {
+        currentList = listA
+        return Data()
+      }
+      return Data(currentList.utf8)
+    }
+
+    await m.guardPinnedAccount()
+    XCTAssertEqual(calls, [["ls"], ["ls"], ["use", "a@example.org"], ["ls"]])
+    XCTAssertEqual(m.active?.email, "a@example.org")
+    XCTAssertNotNil(m.lastPinRestoredAt)
+  }
+
+  @MainActor func testPinGuardRespectsTransientAgyxRunWindow() async {
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    let listA = "* 1  a@example.org\n  2  b@example.org"
+    let listB = "  1  a@example.org\n* 2  b@example.org"
+    m.accounts = Account.parse(Data(listA.utf8))
+    m.lockActiveAccount = true
+
+    var lsCount = 0
+    var calls: [[String]] = []
+    m.pinDebounceDelay = {}
+    m.readExternalPin = { nil }
+    m.run = { args in
+      calls.append(args)
+      lsCount += 1
+      // 第 1 次碰上短暂切换窗口，第 2 次已自动还原
+      return Data((lsCount == 1 ? listB : listA).utf8)
+    }
+
+    await m.guardPinnedAccount()
+    XCTAssertEqual(calls, [["ls"], ["ls"]])
+    XCTAssertNil(m.lastPinRestoredAt)
+  }
+
+  @MainActor func testPinGuardFollowsExplicitExternalPinChange() async {
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    let listA = "* 1  a@example.org\n  2  b@example.org"
+    let listB = "  1  a@example.org\n* 2  b@example.org"
+    m.accounts = Account.parse(Data(listA.utf8))
+    m.lockActiveAccount = true
+
+    var calls: [[String]] = []
+    m.pinDebounceDelay = {}
+    let newer = Date().addingTimeInterval(5)
+    m.readExternalPin = { ExternalPin(email: "b@example.org", modifiedAt: newer) }
+    m.run = { args in
+      calls.append(args)
+      return Data(listB.utf8)
+    }
+
+    await m.guardPinnedAccount()
+    XCTAssertEqual(calls, [["ls"]], "explicit external agyx use must not be overwritten")
+    XCTAssertEqual(m.pinnedEmail, "b@example.org")
+    XCTAssertEqual(m.active?.email, "b@example.org")
+    XCTAssertNil(m.lastPinRestoredAt)
+  }
+
+  @MainActor func testPinLockUpdatesOnSelectAndPersists() async throws {
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    let listA = "* 1  a@example.org\n  2  b@example.org"
+    let listB = "  1  a@example.org\n* 2  b@example.org"
+    m.accounts = Account.parse(Data(listA.utf8))
+    for a in m.accounts { m.schedule[a.id] = Schedule(attempted: Date()) }
+    m.lockActiveAccount = true
+    m.detectRunningCLI = { _ in [] }
+    m.run = { _ in Data(listB.utf8) }
+
+    m.select(m.accounts[1])
+    for _ in 0..<100 where m.switching != nil || m.listing || m.pinnedEmail != "b@example.org" {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(m.pinnedEmail, "b@example.org")
+
+    let reloaded = Model(cacheURL: nil, defaults: suite)
+    XCTAssertTrue(reloaded.lockActiveAccount)
+    XCTAssertEqual(reloaded.pinnedEmail, "b@example.org")
+
+    reloaded.lockActiveAccount = false
+    XCTAssertNil(reloaded.pinnedEmail)
+  }
+
+  @MainActor func testLockedAccountVisualRender() throws {
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    m.accounts = [
+      Account(number: 1, email: "alpha@example.org", alias: "Alpha", active: true),
+      Account(number: 2, email: "beta@example.org", alias: "Beta", active: false),
+    ]
+    let base = String(decoding: fixture, as: UTF8.self)
+    for a in m.accounts {
+      m.quotas[a.id] = try Quota.read(
+        Data(base.replacingOccurrences(of: "a@example.org", with: a.email).utf8),
+        email: a.email)
+    }
+    m.lockActiveAccount = true
+    m.lastPinRestoredAt = Date()
+    m.cliWarningSessions = [
+      RunningCLISession(
+        pid: 29406, ppid: 27244, tty: "ttys023",
+        startedAt: Date(timeIntervalSinceNow: -3 * 86400), email: nil)
+    ]
+
+    let prefs = UserDefaults(suiteName: UUID().uuidString)!
+    prefs.set(true, forKey: "compact")
+    prefs.set(true, forKey: "rings")
+    prefs.set(true, forKey: "mail")
+
+    for (lang, name) in [
+      (AppLanguage.zh.rawValue, "agys-locked-zh.png"),
+      (AppLanguage.en.rawValue, "agys-locked-en.png"),
+    ] {
+      prefs.set(lang, forKey: "language")
+      let renderer = ImageRenderer(
+        content: Panel(model: m)
+          .defaultAppStorage(prefs)
+          .background(.background)
+          .environment(\.colorScheme, .dark))
+      renderer.scale = 2
+      let rep = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+      XCTAssertEqual(rep.pixelsWide, 1000)
+      try rep.representation(using: .png, properties: [:])?.write(
+        to: URL(fileURLWithPath: NSTemporaryDirectory() + name))
+      print(NSTemporaryDirectory() + name)
+    }
+  }
 }

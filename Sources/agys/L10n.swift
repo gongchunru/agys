@@ -65,6 +65,9 @@ struct L10n: Sendable {
   var menuRingMode: String { en ? "Ring Quota Style" : "圆环展示额度" }
   var menuShowName: String { en ? "Show Account Name" : "显示账号名" }
   var menuShowEmail: String { en ? "Show Full Email" : "显示邮箱（完整）" }
+  var menuLockActiveAccount: String {
+    en ? "Lock Active Account (Anti-Overwrite)" : "锁定当前账号（防旧终端覆写）"
+  }
   var menuAutoRefresh: String { en ? "Auto Refresh" : "自动刷新" }
   var menuManualOnly: String { en ? "Manual Only" : "仅手动" }
   var menuLanguage: String { en ? "Language" : "语言 / Language" }
@@ -119,6 +122,20 @@ struct L10n: Sendable {
     en
       ? "May overwrite the active account when auto-refreshing tokens (~55m)"
       : "约 55 分钟后自动刷新 token 时可能覆写当前账号"
+  }
+  var cliWarningSubtitleLocked: String {
+    en
+      ? "Account lock is on (auto-restores if overwritten); close idle sessions if unneeded"
+      : "已开启账号锁定（被覆写将自动恢复），也可按需关闭闲置会话"
+  }
+  var tipAccountLocked: String {
+    en
+      ? "Active account is locked; auto-restores if an older agy CLI overwrites Keychain"
+      : "已锁定当前账号，若被旧 agy 进程刷新覆写将自动恢复"
+  }
+  func footerAutoRestored(_ date: Date) -> String {
+    let time = date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+    return en ? "Auto-restored at \(time)" : "已于 \(time) 自动防覆写恢复"
   }
   var cliWarningDetails: String { en ? "Details" : "详情" }
   var cliWarningHide: String { en ? "Hide" : "收起" }

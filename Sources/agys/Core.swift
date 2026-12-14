@@ -334,6 +334,29 @@ enum Backend {
   }
 }
 
+struct ExternalPin: Equatable, Sendable {
+  let email: String
+  let modifiedAt: Date
+}
+
+enum ExternalPinStore {
+  static var defaultURL: URL {
+    FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent(".config/agyx/pin")
+  }
+
+  static func read(from url: URL = defaultURL) -> ExternalPin? {
+    guard let data = try? Data(contentsOf: url),
+      let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+      let mtime = attrs[.modificationDate] as? Date
+    else { return nil }
+    let email = String(decoding: data, as: UTF8.self)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !email.isEmpty, email.contains("@") else { return nil }
+    return ExternalPin(email: email, modifiedAt: mtime)
+  }
+}
+
 struct RunningCLISession: Identifiable, Equatable, Sendable {
   let pid: Int32
   let ppid: Int32

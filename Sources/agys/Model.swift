@@ -11,9 +11,18 @@ import SwiftUI
   var terminateCLI: @Sendable ([Int32]) async -> Set<Int32> = { pids in
     await CLISessionMonitor.terminate(pids)
   }
+  var readExternalPin: @Sendable () -> ExternalPin? = { ExternalPinStore.read() }
+  var pinDebounceDelay: @Sendable () async -> Void = {
+    try? await Task.sleep(for: .milliseconds(1500))
+  }
   private let cacheURL: URL?
+  private let defaults: UserDefaults
   private var queue: [Account] = []
   private var queueTask: Task<Void, Never>?
+  private var guardingPin = false
+  private var pinRestoreFailures = 0
+  private var nextPinAttemptAt: Date = .distantPast
+  private var pinnedAt: Date
 
   var accounts: [Account] = []
   var quotas: [String: Quota] = [:]
@@ -25,10 +34,39 @@ import SwiftUI
   var error: ModelError?
   var cliWarningSessions: [RunningCLISession] = []
   var terminatingPIDs: Set<Int32> = []
+  var lastPinRestoredAt: Date?
 
-  var minutes = (UserDefaults.standard.object(forKey: "interval") as? Int) ?? 15 {
+  var pinnedEmail: String? {
     didSet {
-      UserDefaults.standard.set(minutes, forKey: "interval")
+      if let pinnedEmail, !pinnedEmail.isEmpty {
+        defaults.set(pinnedEmail, forKey: "pinnedEmail")
+      } else {
+        defaults.removeObject(forKey: "pinnedEmail")
+      }
+    }
+  }
+
+  var lockActiveAccount: Bool {
+    didSet {
+      defaults.set(lockActiveAccount, forKey: "lockActiveAccount")
+      if lockActiveAccount {
+        if let activeEmail = active?.email {
+          anchorPin(to: activeEmail)
+        }
+        pinRestoreFailures = 0
+        nextPinAttemptAt = .distantPast
+      } else {
+        pinnedEmail = nil
+        lastPinRestoredAt = nil
+        pinRestoreFailures = 0
+        nextPinAttemptAt = .distantPast
+      }
+    }
+  }
+
+  var minutes: Int {
+    didSet {
+      defaults.set(minutes, forKey: "interval")
       refreshDue()
     }
   }
@@ -36,14 +74,35 @@ import SwiftUI
   var active: Account? { accounts.first(where: \.active) }
   var ordered: [Account] { accounts.filter(\.active) + accounts.filter { !$0.active } }
 
-  init(cacheURL: URL? = QuotaCache.defaultURL) {
+  func isPinned(_ account: Account) -> Bool {
+    guard lockActiveAccount, let pinnedEmail else { return false }
+    return pinnedEmail.caseInsensitiveCompare(account.email) == .orderedSame
+  }
+
+  private func anchorPin(to email: String, at date: Date = Date()) {
+    pinnedEmail = email
+    pinnedAt = date
+    defaults.set(date.timeIntervalSince1970, forKey: "pinnedAt")
+  }
+
+  init(cacheURL: URL? = QuotaCache.defaultURL, defaults: UserDefaults = .standard) {
     self.cacheURL = cacheURL
+    self.defaults = defaults
+    self.minutes = (defaults.object(forKey: "interval") as? Int) ?? 15
+    self.lockActiveAccount = defaults.bool(forKey: "lockActiveAccount")
+    let savedPin = defaults.string(forKey: "pinnedEmail")?.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.pinnedEmail = (savedPin?.isEmpty == false) ? savedPin : nil
+    let savedPinnedAt = defaults.double(forKey: "pinnedAt")
+    self.pinnedAt = savedPinnedAt > 0 ? Date(timeIntervalSince1970: savedPinnedAt) : Date()
     if let cacheURL, let snap = QuotaCache.load(from: cacheURL) {
       accounts = snap.accounts
       quotas = snap.quotas
       for (id, quota) in snap.quotas {
         schedule[id] = Schedule(attempted: quota.updated, failures: 0)
       }
+    }
+    if lockActiveAccount, pinnedEmail == nil, let activeEmail = active?.email {
+      anchorPin(to: activeEmail)
     }
   }
 
@@ -81,6 +140,9 @@ import SwiftUI
           quotas[action[1]] = nil
           schedule[action[1]] = nil
           queue.removeAll { $0.id == action[1] }
+          if let pinned = pinnedEmail, pinned.caseInsensitiveCompare(action[1]) == .orderedSame {
+            pinnedEmail = nil
+          }
         }
         listing = false
         await sync()
@@ -105,6 +167,19 @@ import SwiftUI
       quotas = quotas.filter { valid.contains($0.key) }
       schedule = schedule.filter { valid.contains($0.key) }
       queue.removeAll { !valid.contains($0.id) }
+      if lockActiveAccount {
+        if let pinned = pinnedEmail {
+          if !parsed.contains(where: { $0.email.caseInsensitiveCompare(pinned) == .orderedSame }) {
+            if let activeEmail = active?.email {
+              anchorPin(to: activeEmail)
+            } else {
+              pinnedEmail = nil
+            }
+          }
+        } else if let activeEmail = active?.email {
+          anchorPin(to: activeEmail)
+        }
+      }
       self.error = nil
       persistCache()
       refreshDue(all: all)
@@ -186,6 +261,12 @@ import SwiftUI
         if active?.id != a.id {
           self.error = .switchUnconfirmed
         } else {
+          if lockActiveAccount {
+            anchorPin(to: a.email)
+            lastPinRestoredAt = nil
+            pinRestoreFailures = 0
+            nextPinAttemptAt = .distantPast
+          }
           let sessions = await detectRunningCLI(a.email)
           if active?.id == a.id {
             self.cliWarningSessions = sessions
@@ -220,6 +301,90 @@ import SwiftUI
       let stopped = await terminateCLI(pids)
       terminatingPIDs.subtract(pids)
       cliWarningSessions.removeAll { stopped.contains($0.pid) }
+    }
+  }
+
+  /// 纯本地检测全局登录账号是否被旧 agy 进程刷新覆写；若偏离锁定账号且非外部显式切号，则自动写回
+  func guardPinnedAccount(now: Date = Date()) async {
+    guard lockActiveAccount,
+      let target = pinnedEmail,
+      !guardingPin,
+      !listing,
+      switching == nil,
+      login == nil,
+      now >= nextPinAttemptAt
+    else { return }
+
+    guardingPin = true
+    defer { guardingPin = false }
+
+    guard let firstParsed = try? Account.parse(await run(["ls"])) else { return }
+    guard let current = firstParsed.first(where: \.active) else { return }
+    if current.email.caseInsensitiveCompare(target) == .orderedSame {
+      pinRestoreFailures = 0
+      return
+    }
+    // 若锁定目标本身已从账号列表移除，则不再强行恢复
+    guard firstParsed.contains(where: { $0.email.caseInsensitiveCompare(target) == .orderedSame })
+    else {
+      anchorPin(to: current.email, at: now)
+      accounts = firstParsed
+      persistCache()
+      return
+    }
+    // 若外部显式更新了 ~/.config/agyx/pin 且内容正是当前账号，说明用户在终端主动切号，顺应其选择
+    if let ext = readExternalPin(),
+      ext.email.caseInsensitiveCompare(current.email) == .orderedSame,
+      ext.modifiedAt > pinnedAt
+    {
+      anchorPin(to: current.email, at: ext.modifiedAt)
+      accounts = firstParsed
+      persistCache()
+      return
+    }
+
+    // 防抖二次确认：避开 agyx run 启动瞬间 1 秒左右的临时切换窗口
+    await pinDebounceDelay()
+    guard lockActiveAccount,
+      let latestTarget = pinnedEmail,
+      latestTarget.caseInsensitiveCompare(target) == .orderedSame,
+      !listing,
+      switching == nil,
+      login == nil
+    else { return }
+
+    guard let secondParsed = try? Account.parse(await run(["ls"])),
+      let confirmedCurrent = secondParsed.first(where: \.active)
+    else { return }
+    if confirmedCurrent.email.caseInsensitiveCompare(target) == .orderedSame {
+      pinRestoreFailures = 0
+      return
+    }
+    if let ext = readExternalPin(),
+      ext.email.caseInsensitiveCompare(confirmedCurrent.email) == .orderedSame,
+      ext.modifiedAt > pinnedAt
+    {
+      anchorPin(to: confirmedCurrent.email, at: ext.modifiedAt)
+      accounts = secondParsed
+      persistCache()
+      return
+    }
+
+    do {
+      _ = try await run(["use", target])
+      let restoredAt = Date()
+      if let verified = try? Account.parse(await run(["ls"])) {
+        accounts = verified
+        persistCache()
+      }
+      anchorPin(to: target, at: restoredAt)
+      lastPinRestoredAt = restoredAt
+      pinRestoreFailures = 0
+      nextPinAttemptAt = .distantPast
+    } catch {
+      pinRestoreFailures += 1
+      let backoffSeconds = min(300, 30 * (1 << min(3, pinRestoreFailures - 1)))
+      nextPinAttemptAt = Date().addingTimeInterval(Double(backoffSeconds))
     }
   }
 }
