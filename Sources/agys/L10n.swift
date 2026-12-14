@@ -52,6 +52,12 @@ struct L10n: Sendable {
   var tipRefreshAll: String { en ? "Refresh all accounts" : "刷新全部" }
   var tipEditNickname: String { en ? "Edit local nickname" : "设置本地昵称" }
   var tipRefreshOne: String { en ? "Refresh this account" : "仅刷新此账号" }
+  var tipRefreshQueued: String {
+    en ? "Queued for staggered refresh…" : "排队等待错峰刷新…"
+  }
+  func refreshProgress(current: Int, total: Int) -> String {
+    en ? "Refreshing \(current)/\(total)…" : "正在错峰刷新 \(current)/\(total)…"
+  }
   var tipRefreshFailed: String {
     en ? "Refresh failed; showing cached data" : "刷新失败，保留上次结果"
   }

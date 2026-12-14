@@ -445,10 +445,20 @@ struct Panel: View {
         Button {
           Task { await model.sync(all: true) }
         } label: {
-          Image(systemName: "arrow.clockwise")
-            .frame(width: 22, height: 22)
-            .contentShape(Rectangle())
-        }.disabled(model.listing || model.switching != nil).help(t.tipRefreshAll)
+          if model.listing || model.isBatchRefreshing {
+            ProgressView()
+              .controlSize(.small)
+              .frame(width: 22, height: 22)
+          } else {
+            Image(systemName: "arrow.clockwise")
+              .frame(width: 22, height: 22)
+              .contentShape(Rectangle())
+          }
+        }
+        .disabled(model.listing || model.isBatchRefreshing || model.switching != nil)
+        .help(
+          model.batchProgress.map { t.refreshProgress(current: $0.current, total: $0.total) }
+            ?? t.tipRefreshAll)
         Menu {
           Button(t.menuAddAccount) { model.add() }.disabled(model.login != nil || model.listing)
           Button(t.menuImportCurrent) { model.manage(["import"]) }
@@ -533,7 +543,14 @@ struct Panel: View {
             .truncationMode(.tail)
           Spacer(minLength: 0)
         } else {
-          Text(t.footerSchedule(model.minutes)).lineLimit(1)
+          if let progress = model.batchProgress {
+            Text(t.refreshProgress(current: progress.current, total: progress.total))
+              .foregroundStyle(.blue)
+              .monospacedDigit()
+              .lineLimit(1)
+          } else {
+            Text(t.footerSchedule(model.minutes)).lineLimit(1)
+          }
           Spacer()
           if let restoredAt = model.lastPinRestoredAt {
             Text(t.footerAutoRestored(restoredAt))
@@ -668,6 +685,12 @@ struct Row: View {
         Group {
           if model.busy.contains(a.id) {
             ProgressView().controlSize(.small)
+          } else if model.queuedIDs.contains(a.id) {
+            Image(systemName: "clock")
+              .font(.system(size: 12))
+              .foregroundStyle(.secondary)
+              .frame(width: 22, height: 22)
+              .help(l10n.tipRefreshQueued)
           } else {
             Button {
               model.refresh(a)

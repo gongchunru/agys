@@ -28,6 +28,10 @@ import SwiftUI
   var quotas: [String: Quota] = [:]
   var schedule: [String: Schedule] = [:]
   var busy: Set<String> = []
+  var queuedIDs: Set<String> = []
+  var batchTotal = 0
+  var batchDone = 0
+  var isBatchRefreshing = false
   var switching: String?
   var listing = false
   var login: Task<Void, Never>?
@@ -35,6 +39,11 @@ import SwiftUI
   var cliWarningSessions: [RunningCLISession] = []
   var terminatingPIDs: Set<Int32> = []
   var lastPinRestoredAt: Date?
+
+  var batchProgress: (current: Int, total: Int)? {
+    guard isBatchRefreshing, batchTotal > 1 else { return nil }
+    return (min(batchDone + 1, batchTotal), batchTotal)
+  }
 
   var pinnedEmail: String? {
     didSet {
@@ -139,7 +148,7 @@ import SwiftUI
         if action.first == "rm", action.count > 1 {
           quotas[action[1]] = nil
           schedule[action[1]] = nil
-          queue.removeAll { $0.id == action[1] }
+          removeFromQueue(id: action[1])
           if let pinned = pinnedEmail, pinned.caseInsensitiveCompare(action[1]) == .orderedSame {
             pinnedEmail = nil
           }
@@ -156,7 +165,17 @@ import SwiftUI
     }
   }
 
+  private func removeFromQueue(id: String) {
+    let before = queue.count
+    queue.removeAll { $0.id == id }
+    let removed = before - queue.count
+    if queuedIDs.remove(id) != nil || removed > 0 {
+      batchTotal = max(batchDone, batchTotal - max(1, removed))
+    }
+  }
+
   func sync(all: Bool = false) async {
+    if all && isBatchRefreshing { return }
     guard !listing, switching == nil else { return }
     listing = true
     defer { listing = false }
@@ -166,7 +185,8 @@ import SwiftUI
       let valid = Set(parsed.map(\.id))
       quotas = quotas.filter { valid.contains($0.key) }
       schedule = schedule.filter { valid.contains($0.key) }
-      queue.removeAll { !valid.contains($0.id) }
+      let staleQueued = queue.map(\.id).filter { !valid.contains($0) }
+      for id in staleQueued { removeFromQueue(id: id) }
       if lockActiveAccount {
         if let pinned = pinnedEmail {
           if !parsed.contains(where: { $0.email.caseInsensitiveCompare(pinned) == .orderedSame }) {
@@ -191,39 +211,66 @@ import SwiftUI
   }
 
   func refreshDue(all: Bool = false) {
+    if all && isBatchRefreshing { return }
     let dueAccounts = ordered.filter { a in
       all || (schedule[a.id] ?? Schedule()).due(active: a.active, minutes: minutes)
     }
     guard !dueAccounts.isEmpty else { return }
+    if queueTask == nil {
+      batchTotal = 0
+      batchDone = 0
+    }
     for a in dueAccounts {
-      if !busy.contains(a.id), !queue.contains(where: { $0.id == a.id }) {
+      if !busy.contains(a.id), !queuedIDs.contains(a.id), !queue.contains(where: { $0.id == a.id }) {
         queue.append(a)
+        queuedIDs.insert(a.id)
+        batchTotal += 1
       }
     }
+    guard !queue.isEmpty else { return }
     startQueueIfNeeded()
   }
 
   private func startQueueIfNeeded() {
     guard queueTask == nil else { return }
+    isBatchRefreshing = true
     queueTask = Task {
-      defer { queueTask = nil }
+      defer {
+        queueTask = nil
+        isBatchRefreshing = false
+        queuedIDs.removeAll()
+        batchTotal = 0
+        batchDone = 0
+      }
       var fetchedAny = false
       while !Task.isCancelled, !queue.isEmpty {
         let next = queue.removeFirst()
-        if switching == next.id || busy.contains(next.id) { continue }
+        if switching == next.id || busy.contains(next.id) {
+          queuedIDs.remove(next.id)
+          batchDone += 1
+          continue
+        }
         if fetchedAny {
+          // 错峰停顿期间保留 next 在 queuedIDs 中，避免整屏短暂静止造成错觉
           await refreshDelay()
           if Task.isCancelled { break }
+          if switching == next.id || busy.contains(next.id) || !queuedIDs.contains(next.id) {
+            queuedIDs.remove(next.id)
+            batchDone += 1
+            continue
+          }
         }
+        queuedIDs.remove(next.id)
         fetchedAny = true
         await fetchQuota(for: next)
+        batchDone += 1
       }
     }
   }
 
   func refresh(_ a: Account) {
     guard switching != a.id else { return }
-    queue.removeAll { $0.id == a.id }
+    removeFromQueue(id: a.id)
     guard busy.insert(a.id).inserted else { return }
     Task {
       await fetchQuota(for: a, alreadyBusy: true)
@@ -252,7 +299,7 @@ import SwiftUI
     guard !listing, switching == nil, !busy.contains(a.id) else { return }
     switching = a.id
     cliWarningSessions = []
-    queue.removeAll { $0.id == a.id }
+    removeFromQueue(id: a.id)
     Task {
       do {
         _ = try await run(["use", a.email])

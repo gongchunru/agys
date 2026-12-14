@@ -649,4 +649,88 @@ extension CoreTests {
       print(NSTemporaryDirectory() + name)
     }
   }
+
+  @MainActor func testRepeatedRefreshAllDoesNotDuplicateRequests() async throws {
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    let lsData = Data("* 1  a@example.org\n  2  b@example.org\n  3  c@example.org".utf8)
+    m.accounts = Account.parse(lsData)
+
+    var usageCalls: [String] = []
+    var sawQueuedDuringDelay = false
+    var sawProgressDuringBatch = false
+    let base = String(decoding: fixture, as: UTF8.self)
+
+    m.refreshDelay = {
+      await MainActor.run {
+        if !m.queuedIDs.isEmpty { sawQueuedDuringDelay = true }
+        if m.batchProgress != nil { sawProgressDuringBatch = true }
+      }
+      // 模拟用户在错峰停顿期间又连点 2 次「刷新全部」
+      await m.sync(all: true)
+      await MainActor.run { m.refreshDue(all: true) }
+      try? await Task.sleep(for: .milliseconds(5))
+    }
+    m.run = { args in
+      if args == ["ls"] { return lsData }
+      let email = args[1]
+      usageCalls.append(email)
+      try await Task.sleep(for: .milliseconds(10))
+      return Data(base.replacingOccurrences(of: "a@example.org", with: email).utf8)
+    }
+
+    await m.sync(all: true)
+    // 队列开始后立刻再触发一次 sync(all: true)
+    await m.sync(all: true)
+    for _ in 0..<200 where m.isBatchRefreshing || !m.busy.isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(
+      usageCalls, ["a@example.org", "b@example.org", "c@example.org"],
+      "repeated refresh-all clicks during an active batch must not re-queue finished accounts")
+    XCTAssertTrue(sawQueuedDuringDelay, "next account must stay queued during stagger delay")
+    XCTAssertTrue(sawProgressDuringBatch, "batch progress must be visible during staggered refresh")
+    XCTAssertFalse(m.isBatchRefreshing)
+    XCTAssertTrue(m.queuedIDs.isEmpty)
+    XCTAssertNil(m.batchProgress)
+  }
+
+  @MainActor func testRefreshQueueVisualRender() throws {
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    m.accounts = [
+      Account(number: 1, email: "alpha@example.org", alias: "Alpha", active: true),
+      Account(number: 2, email: "beta@example.org", alias: "Beta", active: false),
+      Account(number: 3, email: "gamma@example.org", alias: "Gamma", active: false),
+    ]
+    let base = String(decoding: fixture, as: UTF8.self)
+    for a in m.accounts {
+      m.quotas[a.id] = try Quota.read(
+        Data(base.replacingOccurrences(of: "a@example.org", with: a.email).utf8),
+        email: a.email)
+    }
+    m.isBatchRefreshing = true
+    m.batchTotal = 3
+    m.batchDone = 0
+    m.busy = ["alpha@example.org"]
+    m.queuedIDs = ["beta@example.org", "gamma@example.org"]
+
+    let prefs = UserDefaults(suiteName: UUID().uuidString)!
+    prefs.set(true, forKey: "compact")
+    prefs.set(true, forKey: "rings")
+    prefs.set(true, forKey: "mail")
+    prefs.set(AppLanguage.zh.rawValue, forKey: "language")
+
+    let renderer = ImageRenderer(
+      content: Panel(model: m)
+        .defaultAppStorage(prefs)
+        .background(.background)
+        .environment(\.colorScheme, .dark))
+    renderer.scale = 2
+    let rep = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+    XCTAssertEqual(rep.pixelsWide, 1000)
+    let out = NSTemporaryDirectory() + "agys-refresh-queue-zh.png"
+    try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+    print(out)
+  }
 }
