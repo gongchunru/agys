@@ -218,7 +218,7 @@ struct PanelToggleGuard {
         ? "exclamationmark.triangle"
         : (value ?? 100) < 20 ? "gauge.with.dots.needle.0percent" : "sparkles"
       let percent = value.map { "\($0)%" } ?? "—"
-      statusItem?.button?.image = MenuBarIcon.image(symbol: symbol, text: "G \(percent)")
+      statusItem?.button?.image = MenuBarIcon.image(symbol: symbol, text: percent)
     } onChange: { [weak self] in
       Task { @MainActor [weak self] in
         self?.observeStatusIcon()
@@ -396,8 +396,18 @@ struct PanelToggleGuard {
     let textSize = (text as NSString).size(withAttributes: attrs)
     let config = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
       .applying(.init(paletteColors: [.black]))
-    let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-      .withSymbolConfiguration(config)
+    let sym: NSImage? = {
+      if symbol == "sparkles", let url = Bundle.main.url(forResource: "MenuBarLogo", withExtension: "png"),
+        let logo = NSImage(contentsOf: url)
+      {
+        // 正常状态用品牌 logo（单色模板，随菜单栏深浅自动变色）；告警状态仍用系统符号
+        let h: CGFloat = 14
+        logo.size = NSSize(width: (h * logo.size.width / logo.size.height).rounded(), height: h)
+        return logo
+      }
+      return NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+        .withSymbolConfiguration(config)
+    }()
     let symSize = sym?.size ?? .zero
     let gap: CGFloat = symSize.width > 0 ? 4 : 0
     let padX: CGFloat = 1

@@ -257,15 +257,15 @@ extension CoreTests {
   }
   @MainActor func testMenuBarIconRender() throws {
     let cases = [
-      ("sparkles", "G 93%", "agys-menubar-normal.png"),
-      ("gauge.with.dots.needle.0percent", "G 12%", "agys-menubar-low.png"),
-      ("exclamationmark.triangle", "G —", "agys-menubar-fail.png"),
+      ("sparkles", "93%", "agys-menubar-normal.png"),
+      ("gauge.with.dots.needle.0percent", "12%", "agys-menubar-low.png"),
+      ("exclamationmark.triangle", "—", "agys-menubar-fail.png"),
     ]
     for (symbol, text, file) in cases {
       let img = MenuBarIcon.image(symbol: symbol, text: text)
       XCTAssertTrue(img.isTemplate)
       XCTAssertEqual(img.size.height, 18)
-      XCTAssertGreaterThan(img.size.width, 45)
+      XCTAssertGreaterThan(img.size.width, 30)
       let rep = try XCTUnwrap(img.representations.first as? NSBitmapImageRep)
       // Verify icon area (left 16pt) actually has non-transparent pixels.
       var iconPixels = 0
@@ -1312,6 +1312,7 @@ extension CoreTests {
     let suite = UserDefaults(suiteName: UUID().uuidString)!
     let m = Model(cacheURL: nil, defaults: suite)
     m.fetchProfileName = { _ in nil }
+    m.fetchAvatar = { _ in nil }
     m.accounts = [Account(number: 7, email: "v@example.org", alias: "", active: false)]
     var shouldFail = true
     let okData = Data(
@@ -1475,6 +1476,7 @@ extension CoreTests {
     }
     let store = NameStore()
     m.fetchProfileName = { email in await store.get(email) }
+    m.fetchAvatar = { _ in nil }
 
     await m.sync(all: true)
     for _ in 0..<200
@@ -1544,6 +1546,7 @@ extension CoreTests {
     let suite = UserDefaults(suiteName: UUID().uuidString)!
     let m = Model(cacheURL: nil, defaults: suite)
     m.fetchProfileName = { _ in nil }
+    m.fetchAvatar = { _ in nil }
     m.accounts = [
       Account(number: 1, email: "u1.studio@example.org", alias: "", active: true),
       Account(number: 2, email: "p2.dev@example.org", alias: "", active: false),

@@ -9,7 +9,7 @@ swift build "${build_args[@]}"
 app="$PWD/.build/agys.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$PWD/Resources/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+cp "$PWD/Resources/AppIcon.icns" "$PWD/Resources/MenuBarLogo.png" "$app/Contents/Resources/"
 cp "$(swift build "${build_args[@]}" --show-bin-path)/agys" "$app/Contents/MacOS/agys"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>
@@ -18,8 +18,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>agys</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>27</string>
-<key>CFBundleShortVersionString</key><string>0.8.3</string>
+<key>CFBundleVersion</key><string>28</string>
+<key>CFBundleShortVersionString</key><string>0.8.4</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
