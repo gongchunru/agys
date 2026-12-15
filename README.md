@@ -20,6 +20,7 @@ A lightweight native macOS 15+ menu bar app for monitoring multi-account Gemini 
 
 ### Menu Bar & Native Panel
 - **Crisp status indicator**: Renders a `@2x` template menu bar icon alongside the active account's minimum Gemini remaining quota, automatically switching icons when remaining quota drops below 20% or a refresh fails.
+- **Account avatars & quota colors**: Each account row shows its Google avatar (cached locally; falls back to the number circle, hidden in Privacy mode). Quota rings/bars are blue by default, turn orange at ≤30% and red at ≤10%.
 - **Top-anchored floating panel**: Built with `NSStatusItem` and a top-anchored `NSPanel` that stays pinned under the menu bar as rows expand or collapse and toggles cleanly on click.
 
 ### Quota Views & Privacy
