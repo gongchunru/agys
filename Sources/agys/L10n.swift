@@ -37,15 +37,25 @@ struct L10n: Sendable {
 
   init(en: Bool) { self.en = en }
 
-  func subtitle(count: Int) -> String {
-    en
+  func subtitle(count: Int, visible: Int? = nil, membersOnly: Bool = false) -> String {
+    if membersOnly, let visible, visible < count {
+      return en
+        ? "Gemini Quota · \(visible)/\(count) paid accounts"
+        : "Gemini 剩余额度 · \(visible)/\(count) 个会员账号"
+    }
+    if membersOnly {
+      return en
+        ? "Gemini Quota · \(count) paid \(count == 1 ? "account" : "accounts")"
+        : "Gemini 剩余额度 · \(count) 个会员账号"
+    }
+    return en
       ? "Gemini Quota · \(count) \(count == 1 ? "account" : "accounts")"
       : "Gemini 剩余额度 · \(count) 个账号"
   }
 
   var tipShowPlain: String { en ? "Show names & emails" : "显示账号和名字" }
   var tipMaskPrivacy: String { en ? "Mask names & emails" : "打码账号和名字" }
-  var tipSwitchToNumbers: String { en ? "Switch to numeric view" : "切换为数字展示" }
+  var tipSwitchToBars: String { en ? "Switch to progress bar view" : "切换为进度条展示" }
   var tipSwitchToRings: String { en ? "Switch to ring view" : "切换为圆环展示" }
   var tipExpandAll: String { en ? "Expand all accounts" : "全部展开" }
   var tipCompactList: String { en ? "Switch to compact list" : "切换为简洁列表" }
@@ -71,6 +81,11 @@ struct L10n: Sendable {
   var menuRingMode: String { en ? "Ring Quota Style" : "圆环展示额度" }
   var menuShowName: String { en ? "Show Account Name" : "显示账号名" }
   var menuShowEmail: String { en ? "Show Full Email" : "显示邮箱（完整）" }
+  var menuMembersOnly: String { en ? "Paid Accounts Only" : "只展示会员账号" }
+  var emptyMembersOnly: String {
+    en ? "No paid accounts found" : "暂无会员账号"
+  }
+  var showAllAccounts: String { en ? "Show All Accounts" : "显示全部账号" }
   var menuLockActiveAccount: String {
     en ? "Lock Active Account (Anti-Overwrite)" : "锁定当前账号（防旧终端覆写）"
   }
@@ -107,6 +122,30 @@ struct L10n: Sendable {
     en ? "No quota details yet. Click refresh." : "暂无详细额度，点击刷新获取"
   }
   var refreshFailed: String { en ? "Refresh failed" : "刷新失败" }
+  var verifyBadge: String { en ? "Verify" : "需验证" }
+  var verifyRequiredTitle: String {
+    en ? "Account verification required" : "该账号需要完成身份验证"
+  }
+  var verifyOpenLink: String { en ? "Open Verify Link" : "打开验证链接" }
+  var verifyCopyLink: String { en ? "Copy Verify Link" : "复制验证链接" }
+  func verifyCopyCommand(_ number: Int, cli: String = "agys") -> String {
+    en ? "Copy Command (\(cli) \(number))" : "复制获取链接命令 (\(cli) \(number))"
+  }
+  var verifyOpenGoogleSecurity: String {
+    en ? "Open Google Account Security" : "打开 Google 账号安全页"
+  }
+  var verifyCopyError: String { en ? "Copy Error Details" : "复制报错详情" }
+  var verifyRetryRefresh: String { en ? "Retry Refresh" : "重新刷新额度" }
+  func verifyNoURLHint(_ number: Int, cli: String = "agys") -> String {
+    en
+      ? "\(cli) CLI did not expose a direct verify URL. Run \(cli) \(number) in terminal to trigger and print the official verification link."
+      : "当前 \(cli) CLI 未返回具体验证链接，可在终端运行 \(cli) \(number) 触发并获取官方验证地址。"
+  }
+  var copiedVerifyLink: String { en ? "Copied verify link" : "已复制验证链接" }
+  func copiedCommand(_ cmd: String) -> String {
+    en ? "Copied: \(cmd)" : "已复制命令：\(cmd)"
+  }
+  var copiedErrorDetails: String { en ? "Copied error details" : "已复制报错详情" }
   var lastUpdated: String { en ? "Updated" : "上次更新" }
   var editNickname: String { en ? "Nickname" : "编辑昵称" }
   var nicknameTitle: String { en ? "Local Nickname" : "本地昵称" }

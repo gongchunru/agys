@@ -1,3 +1,5 @@
+import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -118,6 +120,13 @@ enum TierBadge: Equatable, Sendable {
     }
   }
 
+  var isPaidMember: Bool {
+    switch self {
+    case .ultra, .pro: true
+    case .starter, .free, .other: false
+    }
+  }
+
   static func parse(_ raw: String?) -> Self? {
     guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty
     else { return nil }
@@ -136,6 +145,57 @@ enum TierBadge: Equatable, Sendable {
   }
 }
 
+struct AccountIssue: Equatable, Sendable {
+  let message: String
+  let verifyURL: URL?
+  let needsVerification: Bool
+
+  static func extractHTTPSURL(from raw: String?) -> URL? {
+    guard let raw else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let direct = URL(string: trimmed),
+      direct.scheme?.lowercased() == "https",
+      let host = direct.host, !host.isEmpty
+    {
+      return direct
+    }
+    guard let range = trimmed.range(of: "https://", options: .caseInsensitive) else { return nil }
+    let tail = trimmed[range.lowerBound...]
+    let token = tail.prefix { ch in
+      !ch.isWhitespace && !ch.isNewline && ch != "\"" && ch != "'" && ch != "<" && ch != ">"
+    }
+    var cleaned = String(token)
+    let trailingPunct = CharacterSet(charactersIn: ".,;)]}'\"")
+    while let last = cleaned.unicodeScalars.last, trailingPunct.contains(last) {
+      cleaned.removeLast()
+    }
+    guard let url = URL(string: cleaned),
+      url.scheme?.lowercased() == "https",
+      let host = url.host, !host.isEmpty
+    else { return nil }
+    return url
+  }
+
+  static func parse(message rawMessage: String?, explicitURL: String? = nil) -> Self? {
+    let message = rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let url = extractHTTPSURL(from: explicitURL) ?? extractHTTPSURL(from: message)
+    guard !message.isEmpty || url != nil else { return nil }
+    let lower = message.lowercased()
+    let needsVerify =
+      url != nil
+      || lower.contains("verify your account")
+      || lower.contains("validation_required")
+      || lower.contains("verification required")
+      || (lower.contains("verify") && (lower.contains("403") || lower.contains("account")))
+    return Self(
+      message: message.isEmpty ? "Account verification required." : message,
+      verifyURL: url,
+      needsVerification: needsVerify
+    )
+  }
+}
+
 struct Quota: Codable, Sendable {
   let week: Bucket?
   let hours: Bucket?
@@ -151,17 +211,26 @@ struct Quota: Codable, Sendable {
         let buckets: [Bucket]
       }
       let email: String
-      let groups: [Group]
+      let groups: [Group]?
       let tier: String?
+      let error: String?
+      let validationUrl: String?
+      let validation_url: String?
+      let verificationUrl: String?
+      let verification_url: String?
     }
     let results = try JSONDecoder().decode([Result].self, from: data)
     guard let result = results.first(where: { $0.email == email }) else { throw Failure.invalid }
-    let geminiBuckets = result.groups.filter { $0.displayName.lowercased().hasPrefix("gemini") }
+    let rawGroups = result.groups ?? []
+    let explicitVerify =
+      result.validationUrl ?? result.validation_url ?? result.verificationUrl
+      ?? result.verification_url
+    let geminiBuckets = rawGroups.filter { $0.displayName.lowercased().hasPrefix("gemini") }
       .flatMap(\.buckets)
     func lowest(_ key: String) -> Bucket? {
       geminiBuckets.filter { $0.window == key }.min { $0.remainingFraction < $1.remainingFraction }
     }
-    let parsedGroups: [QuotaGroupItem] = result.groups.compactMap { g in
+    let parsedGroups: [QuotaGroupItem] = rawGroups.compactMap { g in
       guard !g.buckets.isEmpty else { return nil }
       let sorted = g.buckets.enumerated().sorted { a, b in
         let ra = QuotaGroupItem.rank(a.element.window)
@@ -186,7 +255,12 @@ struct Quota: Codable, Sendable {
       groups: parsedGroups,
       updated: Date()
     )
-    guard q.minPercent != nil else { throw Failure.invalid }
+    if q.minPercent == nil {
+      if let issue = AccountIssue.parse(message: result.error, explicitURL: explicitVerify) {
+        throw Failure.accountIssue(issue)
+      }
+      throw Failure.invalid
+    }
     return q
   }
 }
@@ -195,6 +269,7 @@ enum QuotaCache {
   struct Snapshot: Codable, Sendable {
     var accounts: [Account]
     var quotas: [String: Quota]
+    var profileNames: [String: String]?
     var savedAt: Date
   }
 
@@ -233,6 +308,7 @@ enum Failure: Error, Equatable {
   case invalid
   case cliNotFound
   case commandFailed(Int32, String)
+  case accountIssue(AccountIssue)
 }
 struct Schedule {
   var attempted: Date?
@@ -280,6 +356,10 @@ enum Backend {
       if exists(expanded) { return expanded }
     }
     var candidates = [
+      "\(home)/.local/bin/agys",
+      "\(home)/.local/bin/agys-cli",
+      "/opt/homebrew/bin/agys",
+      "/usr/local/bin/agys",
       "\(home)/.local/bin/agyx",
       "/opt/homebrew/bin/agyx",
       "/usr/local/bin/agyx",
@@ -287,6 +367,7 @@ enum Backend {
     ]
     if let path = env["PATH"] {
       for dir in path.split(separator: ":") where !dir.isEmpty {
+        candidates.append("\(dir)/agys")
         candidates.append("\(dir)/agyx")
       }
     }
@@ -295,6 +376,12 @@ enum Backend {
       if exists(path) { return path }
     }
     return nil
+  }
+
+  static var cliCommandName: String {
+    guard let cli = resolveCLI() else { return "agys" }
+    let base = (cli as NSString).lastPathComponent.lowercased()
+    return base.hasPrefix("agys") ? "agys" : "agyx"
   }
 
   static func run(_ args: [String]) async throws -> Data {
@@ -335,18 +422,207 @@ enum Backend {
   }
 }
 
+enum ProfileNameResolver {
+  private struct UserInfoResponse: Decodable {
+    let name: String?
+    let given_name: String?
+    let family_name: String?
+    let picture: String?
+  }
+
+  private struct TokenContainer: Decodable {
+    struct NestedToken: Decodable {
+      let access_token: String?
+    }
+    let access_token: String?
+    let accessToken: String?
+    let token: NestedToken?
+  }
+
+  /// 从 Keychain 原始串中解码 OAuth access_token（兼容明文 JSON、hex 编码 JSON 与 go-keyring-base64）
+  static func decodeAccessToken(from rawSecret: String) -> String? {
+    let trimmed = rawSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    var candidates: [String] = [trimmed]
+    if let hexData = decodeHex(trimmed), let hexStr = String(data: hexData, encoding: .utf8) {
+      candidates.append(hexStr)
+    }
+    for item in candidates {
+      var candidate = item.trimmingCharacters(in: .whitespacesAndNewlines)
+      if candidate.hasPrefix("go-keyring-base64:") {
+        candidate = String(candidate.dropFirst("go-keyring-base64:".count))
+      }
+      if let b64Data = Data(base64Encoded: candidate),
+        let b64Str = String(data: b64Data, encoding: .utf8)
+      {
+        candidates.append(b64Str)
+      }
+    }
+    let dec = JSONDecoder()
+    for text in candidates {
+      let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard clean.hasPrefix("{"), let data = clean.data(using: .utf8),
+        let parsed = try? dec.decode(TokenContainer.self, from: data)
+      else { continue }
+      let token =
+        parsed.access_token ?? parsed.accessToken ?? parsed.token?.access_token
+      if let token = token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+        return token
+      }
+    }
+    return nil
+  }
+
+  private static func decodeHex(_ s: String) -> Data? {
+    guard s.count >= 2, s.count % 2 == 0 else { return nil }
+    var bytes = [UInt8]()
+    bytes.reserveCapacity(s.count / 2)
+    var idx = s.startIndex
+    while idx < s.endIndex {
+      let next = s.index(idx, offsetBy: 2)
+      guard let byte = UInt8(s[idx..<next], radix: 16) else { return nil }
+      bytes.append(byte)
+      idx = next
+    }
+    return Data(bytes)
+  }
+
+  static func parsePictureURL(from userInfoData: Data) -> URL? {
+    guard let info = try? JSONDecoder().decode(UserInfoResponse.self, from: userInfoData),
+      let raw = info.picture?.trimmingCharacters(in: .whitespacesAndNewlines),
+      let url = URL(string: raw), url.scheme == "https"
+    else { return nil }
+    return url
+  }
+
+  static func parseDisplayName(from userInfoData: Data) -> String? {
+    guard let info = try? JSONDecoder().decode(UserInfoResponse.self, from: userInfoData) else {
+      return nil
+    }
+    if let name = info.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+      return name
+    }
+    let parts = [info.given_name, info.family_name]
+      .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    return parts.isEmpty ? nil : parts.joined(separator: " ")
+  }
+
+  private static func readKeychainSecret(service: String, account: String) -> String? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+    p.arguments = ["find-generic-password", "-s", service, "-a", account, "-w"]
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    p.standardInput = FileHandle.nullDevice
+    do {
+      try p.run()
+      let data = out.fileHandleForReading.readDataToEndOfFile()
+      p.waitUntilExit()
+      guard p.terminationStatus == 0 else { return nil }
+      return String(decoding: data, as: UTF8.self)
+    } catch {
+      return nil
+    }
+  }
+
+  static func fetchUserInfo(for email: String) async -> Data? {
+    let services = Backend.cliCommandName == "agys" ? ["agys", "agyx"] : ["agyx", "agys"]
+    let accessToken: String? = await Task.detached(priority: .utility) {
+      for svc in services {
+        if let raw = readKeychainSecret(service: svc, account: email),
+          let token = decodeAccessToken(from: raw)
+        {
+          return token
+        }
+      }
+      return nil
+    }.value
+    guard let accessToken,
+      let url = URL(string: "https://www.googleapis.com/oauth2/v3/userinfo")
+    else { return nil }
+    var req = URLRequest(url: url)
+    req.timeoutInterval = 8
+    req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+    do {
+      let (data, resp) = try await URLSession.shared.data(for: req)
+      guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+        return nil
+      }
+      return data
+    } catch {
+      return nil
+    }
+  }
+
+  static func fetchDisplayName(for email: String) async -> String? {
+    guard let data = await fetchUserInfo(for: email) else { return nil }
+    return parseDisplayName(from: data)
+  }
+
+  /// 下载 Google 头像原图数据（不带 token；非 https / 非图片 / 过大都丢弃）。
+  static func fetchAvatar(for email: String) async -> Data? {
+    guard let info = await fetchUserInfo(for: email), let url = parsePictureURL(from: info)
+    else { return nil }
+    var req = URLRequest(url: url)
+    req.timeoutInterval = 8
+    do {
+      let (data, resp) = try await URLSession.shared.data(for: req)
+      guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+        data.count < 2_000_000, NSImage(data: data) != nil
+      else { return nil }
+      return data
+    } catch {
+      return nil
+    }
+  }
+}
+
+enum AvatarStore {
+  static var directory: URL? {
+    FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+      .appendingPathComponent("agys/avatars", isDirectory: true)
+  }
+
+  private static func file(for email: String) -> URL? {
+    let hash = SHA256.hash(data: Data(email.lowercased().utf8))
+      .map { String(format: "%02x", $0) }.joined()
+    return directory?.appendingPathComponent(hash + ".img")
+  }
+
+  static func load(for email: String) -> Data? {
+    file(for: email).flatMap { try? Data(contentsOf: $0) }
+  }
+
+  static func save(_ data: Data, for email: String) {
+    guard let dir = directory, let f = file(for: email) else { return }
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    try? data.write(to: f, options: .atomic)
+  }
+
+  static func remove(for email: String) {
+    if let f = file(for: email) { try? FileManager.default.removeItem(at: f) }
+  }
+}
+
 struct ExternalPin: Equatable, Sendable {
   let email: String
   let modifiedAt: Date
 }
 
 enum ExternalPinStore {
-  static var defaultURL: URL {
-    FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent(".config/agyx/pin")
+  static var defaultURLs: [URL] {
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    return [
+      home.appendingPathComponent(".config/agys/pin"),
+      home.appendingPathComponent(".config/agyx/pin"),
+    ]
   }
 
-  static func read(from url: URL = defaultURL) -> ExternalPin? {
+  static var defaultURL: URL { defaultURLs[0] }
+
+  static func read(from url: URL) -> ExternalPin? {
     guard let data = try? Data(contentsOf: url),
       let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
       let mtime = attrs[.modificationDate] as? Date
@@ -355,6 +631,10 @@ enum ExternalPinStore {
       .trimmingCharacters(in: .whitespacesAndNewlines)
     guard !email.isEmpty, email.contains("@") else { return nil }
     return ExternalPin(email: email, modifiedAt: mtime)
+  }
+
+  static func read(from urls: [URL] = defaultURLs) -> ExternalPin? {
+    urls.compactMap { read(from: $0) }.max(by: { $0.modifiedAt < $1.modifiedAt })
   }
 }
 
@@ -504,22 +784,27 @@ enum CLISessionMonitor {
   static func loadAgyxRunMetadata(home: String = NSHomeDirectory()) -> (
     byPID: [Int32: String], byPPID: [Int32: String]
   ) {
-    let dir = URL(fileURLWithPath: home).appendingPathComponent(".config/agyx/run")
-    guard
-      let urls = try? FileManager.default.contentsOfDirectory(
-        at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-    else { return ([:], [:]) }
+    let dirs = [
+      URL(fileURLWithPath: home).appendingPathComponent(".config/agys/run"),
+      URL(fileURLWithPath: home).appendingPathComponent(".config/agyx/run"),
+    ]
     var byPID: [Int32: String] = [:]
     var byPPID: [Int32: String] = [:]
     let dec = JSONDecoder()
-    for url in urls where url.pathExtension == "json" {
-      guard let data = try? Data(contentsOf: url),
-        let meta = try? dec.decode(RunMetadata.self, from: data),
-        let email = meta.email?.trimmingCharacters(in: .whitespacesAndNewlines),
-        !email.isEmpty
+    for dir in dirs {
+      guard
+        let urls = try? FileManager.default.contentsOfDirectory(
+          at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
       else { continue }
-      if let child = meta.child { byPID[child] = email }
-      if let parent = meta.pid { byPPID[parent] = email }
+      for url in urls where url.pathExtension == "json" {
+        guard let data = try? Data(contentsOf: url),
+          let meta = try? dec.decode(RunMetadata.self, from: data),
+          let email = meta.email?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !email.isEmpty
+        else { continue }
+        if let child = meta.child { byPID[child] = email }
+        if let parent = meta.pid { byPPID[parent] = email }
+      }
     }
     return (byPID, byPPID)
   }

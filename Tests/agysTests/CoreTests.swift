@@ -64,6 +64,13 @@ final class CoreTests: XCTestCase {
       Backend.resolveCLI(
         env: [:],
         home: "/Users/demo",
+        exists: { $0 == "/Users/demo/.local/bin/agys" || $0 == "/Users/demo/.local/bin/agyx" }),
+      "/Users/demo/.local/bin/agys"
+    )
+    XCTAssertEqual(
+      Backend.resolveCLI(
+        env: [:],
+        home: "/Users/demo",
         exists: { $0 == "/Users/demo/.local/bin/agyx" }),
       "/Users/demo/.local/bin/agyx"
     )
@@ -1259,5 +1266,340 @@ extension CoreTests {
     XCTAssertTrue(zh.switchConfirmMessage(mixedImpact, locked: true).contains("1 个未知"))
     XCTAssertTrue(en.switchConfirmMessage(mixedImpact, locked: false).contains("1 other-account"))
     XCTAssertTrue(en.switchConfirmMessage(mixedImpact, locked: false).contains("1 unknown"))
+  }
+
+  @MainActor func testAccountIssueParsingAndVerifyLifecycle() async throws {
+    // 1. 纯文本 403 Verify 报错（当前 agyx 实际返回形态）
+    let plain403 = Data(
+      #"[{"email":"v@example.org","groups":[],"error":"retrieveUserQuotaSummary: HTTP 403: Verify your account to continue."}]"#
+        .utf8)
+    do {
+      _ = try Quota.read(plain403, email: "v@example.org")
+      XCTFail("expected accountIssue")
+    } catch Failure.accountIssue(let issue) {
+      XCTAssertTrue(issue.needsVerification)
+      XCTAssertNil(issue.verifyURL)
+      XCTAssertTrue(issue.message.contains("Verify your account"))
+    }
+
+    // 2. 带显式 validationUrl 字段
+    let withField = Data(
+      #"[{"email":"v@example.org","groups":[],"error":"Verify your account","validationUrl":"https://accounts.google.com/verify?token=abc"}]"#
+        .utf8)
+    do {
+      _ = try Quota.read(withField, email: "v@example.org")
+      XCTFail("expected accountIssue")
+    } catch Failure.accountIssue(let issue) {
+      XCTAssertTrue(issue.needsVerification)
+      XCTAssertEqual(issue.verifyURL?.absoluteString, "https://accounts.google.com/verify?token=abc")
+    }
+
+    // 3. 报错文本内嵌 https URL（自动剔除结尾标点）且拒绝非 https scheme
+    let inline = AccountIssue.parse(
+      message: "HTTP 403: Verify at https://accounts.google.com/verify?x=1.")
+    XCTAssertEqual(inline?.verifyURL?.absoluteString, "https://accounts.google.com/verify?x=1")
+    XCTAssertEqual(inline?.needsVerification, true)
+
+    let badScheme = AccountIssue.parse(
+      message: "HTTP 403: Verify your account", explicitURL: "javascript:alert(1)")
+    XCTAssertNil(badScheme?.verifyURL)
+    XCTAssertEqual(badScheme?.needsVerification, true)
+
+    let nonVerify = AccountIssue.parse(message: "HTTP 503: Service Unavailable")
+    XCTAssertEqual(nonVerify?.needsVerification, false)
+
+    // 4. Model 刷新先捕获 issue，恢复后自动清除
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    m.fetchProfileName = { _ in nil }
+    m.accounts = [Account(number: 7, email: "v@example.org", alias: "", active: false)]
+    var shouldFail = true
+    let okData = Data(
+      String(decoding: fixture, as: UTF8.self)
+        .replacingOccurrences(of: "a@example.org", with: "v@example.org").utf8)
+    m.run = { _ in shouldFail ? plain403 : okData }
+
+    m.refresh(m.accounts[0])
+    for _ in 0..<100 where !m.busy.isEmpty || m.issues["v@example.org"] == nil {
+      try await Task.sleep(for: .milliseconds(3))
+    }
+    XCTAssertEqual(m.issues["v@example.org"]?.needsVerification, true)
+
+    shouldFail = false
+    m.refresh(m.accounts[0])
+    for _ in 0..<100 where !m.busy.isEmpty || m.issues["v@example.org"] != nil {
+      try await Task.sleep(for: .milliseconds(3))
+    }
+    XCTAssertNil(m.issues["v@example.org"])
+    XCTAssertEqual(m.quotas["v@example.org"]?.minPercent, 42)
+  }
+
+  @MainActor func testVerifyIssueVisualRender() throws {
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    m.accounts = [
+      Account(number: 1, email: "alpha@example.org", alias: "Alpha", active: true),
+      Account(number: 7, email: "verify7@example.org", alias: "Account 7", active: false),
+      Account(number: 8, email: "verify8@example.org", alias: "Account 8", active: false),
+    ]
+    let base = String(decoding: fixture, as: UTF8.self)
+    m.quotas["alpha@example.org"] = try Quota.read(
+      Data(base.replacingOccurrences(of: "a@example.org", with: "alpha@example.org").utf8),
+      email: "alpha@example.org")
+    m.issues["verify7@example.org"] = AccountIssue.parse(
+      message: "retrieveUserQuotaSummary: HTTP 403: Verify your account to continue.")
+    m.issues["verify8@example.org"] = AccountIssue.parse(
+      message: "retrieveUserQuotaSummary: HTTP 403: Verify your account to continue.",
+      explicitURL: "https://accounts.google.com/v3/signin/verify?id=demo")
+
+    let prefs = UserDefaults(suiteName: UUID().uuidString)!
+    prefs.set(true, forKey: "compact")
+    prefs.set(true, forKey: "rings")
+    prefs.set(true, forKey: "mail")
+    prefs.set(AppLanguage.zh.rawValue, forKey: "language")
+
+    for (expanded, name) in [
+      (Set<String>(), "agys-verify-compact-zh.png"),
+      (Set<String>(["verify7@example.org", "verify8@example.org"]), "agys-verify-expanded-zh.png"),
+    ] {
+      let renderer = ImageRenderer(
+        content: Panel(model: m, initialExpanded: expanded)
+          .defaultAppStorage(prefs)
+          .background(.background)
+          .environment(\.colorScheme, .dark))
+      renderer.scale = 2
+      let rep = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+      XCTAssertEqual(rep.pixelsWide, 1000)
+      let out = NSTemporaryDirectory() + name
+      try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+      print(out)
+    }
+  }
+
+  func testProfileNameResolverDecodingAndParsing() {
+    // 1. 明文 JSON 多种 token 键位
+    XCTAssertEqual(
+      ProfileNameResolver.decodeAccessToken(from: #"{"access_token":"tok-plain"}"#),
+      "tok-plain")
+    XCTAssertEqual(
+      ProfileNameResolver.decodeAccessToken(from: #"{"accessToken":"tok-camel"}"#),
+      "tok-camel")
+    XCTAssertEqual(
+      ProfileNameResolver.decodeAccessToken(from: #"{"token":{"access_token":"tok-nested"}}"#),
+      "tok-nested")
+
+    // 2. go-keyring-base64 格式与 macOS Keychain 返回的 hex(go-keyring-base64(...)) 格式
+    let rawJSON = #"{"access_token":"tok-keyring-123","token_type":"Bearer"}"#
+    let keyringStr = "go-keyring-base64:" + Data(rawJSON.utf8).base64EncodedString()
+    XCTAssertEqual(ProfileNameResolver.decodeAccessToken(from: keyringStr), "tok-keyring-123")
+    let hexEncoded = Data(keyringStr.utf8).map { String(format: "%02x", $0) }.joined()
+    XCTAssertEqual(ProfileNameResolver.decodeAccessToken(from: hexEncoded), "tok-keyring-123")
+
+    // 3. 非法/空值
+    XCTAssertNil(ProfileNameResolver.decodeAccessToken(from: ""))
+    XCTAssertNil(ProfileNameResolver.decodeAccessToken(from: "not-json"))
+    XCTAssertNil(ProfileNameResolver.decodeAccessToken(from: #"{"access_token":"   "}"#))
+
+    // 4. Google OIDC userinfo 解析
+    XCTAssertEqual(
+      ProfileNameResolver.parseDisplayName(
+        from: Data(#"{"name":"Alex Chen","given_name":"Alex","family_name":"Chen"}"#.utf8)),
+      "Alex Chen")
+    XCTAssertEqual(
+      ProfileNameResolver.parseDisplayName(
+        from: Data(#"{"given_name":"Jordan","family_name":"Rivera"}"#.utf8)),
+      "Jordan Rivera")
+    XCTAssertEqual(
+      ProfileNameResolver.parseDisplayName(from: Data(#"{"name":"  ","given_name":"Solo"}"#.utf8)),
+      "Solo")
+    XCTAssertNil(ProfileNameResolver.parseDisplayName(from: Data(#"{"name":"  "}"#.utf8)))
+    XCTAssertNil(ProfileNameResolver.parseDisplayName(from: Data("invalid".utf8)))
+
+    // 5. 付费会员档位判定
+    XCTAssertTrue(TierBadge.ultra.isPaidMember)
+    XCTAssertTrue(TierBadge.pro.isPaidMember)
+    XCTAssertFalse(TierBadge.starter.isPaidMember)
+    XCTAssertFalse(TierBadge.free.isPaidMember)
+    XCTAssertFalse(TierBadge.other("Basic").isPaidMember)
+  }
+
+  @MainActor func testProfileNamesCacheAndMembersOnlyFilter() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let cacheURL = dir.appendingPathComponent("cache.json")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: cacheURL, defaults: suite)
+    m.refreshDelay = {}
+    m.detectRunningCLI = { _ in [] }
+
+    let listOutput = Data(
+      """
+      *1 u1@example.org
+       2 p1@example.org Work Pro
+       3 s1@example.org
+       4 f1@example.org
+       5 pending@example.org
+      """.utf8)
+
+    func makeQuotaJSON(email: String, tier: String) -> Data {
+      let raw = String(decoding: fixture, as: UTF8.self)
+        .replacingOccurrences(
+          of: #""email":"a@example.org""#,
+          with: #""email":"\#(email)","tier":"\#(tier)""#)
+      return Data(raw.utf8)
+    }
+
+    m.run = { args in
+      if args.first == "ls" { return listOutput }
+      if args.first == "usage", args.count >= 2 {
+        switch args[1] {
+        case "u1@example.org": return makeQuotaJSON(email: "u1@example.org", tier: "Google AI Ultra")
+        case "p1@example.org": return makeQuotaJSON(email: "p1@example.org", tier: "Google AI Pro")
+        case "s1@example.org": return makeQuotaJSON(email: "s1@example.org", tier: "Starter")
+        case "f1@example.org": return makeQuotaJSON(email: "f1@example.org", tier: "Free")
+        default: throw Failure.invalid
+        }
+      }
+      return Data()
+    }
+
+    actor NameStore {
+      var names: [String: String] = [
+        "u1@example.org": "Alex Chen",
+        "p1@example.org": "Jordan Rivera",
+        "s1@example.org": "Taylor Wu",
+      ]
+      func get(_ email: String) -> String? { names[email] }
+      func set(_ email: String, _ name: String) { names[email] = name }
+    }
+    let store = NameStore()
+    m.fetchProfileName = { email in await store.get(email) }
+
+    await m.sync(all: true)
+    for _ in 0..<200
+    where m.isBatchRefreshing || !m.busy.isEmpty || m.profileNames["u1@example.org"] == nil
+      || m.profileNames["s1@example.org"] == nil
+    {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+
+    // 显示名称优先级：CLI alias > Google 真实账号名 > 邮箱前缀
+    let accByEmail = Dictionary(uniqueKeysWithValues: m.accounts.map { ($0.email, $0) })
+    let u1 = try XCTUnwrap(accByEmail["u1@example.org"])
+    let p1 = try XCTUnwrap(accByEmail["p1@example.org"])
+    let s1 = try XCTUnwrap(accByEmail["s1@example.org"])
+    let f1 = try XCTUnwrap(accByEmail["f1@example.org"])
+    XCTAssertEqual(m.defaultDisplayName(for: u1), "Alex Chen")
+    XCTAssertEqual(m.defaultDisplayName(for: p1), "Work Pro")
+    XCTAssertEqual(m.defaultDisplayName(for: s1), "Taylor Wu")
+    XCTAssertEqual(m.defaultDisplayName(for: f1), "f1")
+
+    // 会员过滤：保留 Ultra / Pro 以及尚未拉取到 tier 的账号，过滤 Starter / Free
+    XCTAssertEqual(m.visibleAccounts(membersOnly: false).count, 5)
+    let visiblePaid = m.visibleAccounts(membersOnly: true).map(\.email)
+    XCTAssertEqual(visiblePaid, ["u1@example.org", "p1@example.org", "pending@example.org"])
+
+    // 单行手动刷新会强制拉取更新后的 Google 账号名
+    await store.set("u1@example.org", "Alex Chen Updated")
+    m.refresh(u1)
+    for _ in 0..<200
+    where !m.busy.isEmpty || m.profileNames["u1@example.org"] != "Alex Chen Updated"
+    {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(m.defaultDisplayName(for: u1), "Alex Chen Updated")
+
+    // 等待异步缓存落盘并验证重启恢复
+    for _ in 0..<200 {
+      if let snap = QuotaCache.load(from: cacheURL),
+        snap.profileNames?["u1@example.org"] == "Alex Chen Updated"
+      {
+        break
+      }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let reloaded = Model(cacheURL: cacheURL, defaults: suite)
+    XCTAssertEqual(reloaded.profileNames["u1@example.org"], "Alex Chen Updated")
+    XCTAssertEqual(reloaded.profileNames["s1@example.org"], "Taylor Wu")
+
+    // 副标题文案校验
+    let zh = L10n(language: AppLanguage.zh.rawValue)
+    let en = L10n(language: AppLanguage.en.rawValue)
+    XCTAssertEqual(zh.subtitle(count: 7, visible: 5, membersOnly: true), "Gemini 剩余额度 · 5/7 个会员账号")
+    XCTAssertEqual(zh.subtitle(count: 7, visible: 7, membersOnly: false), "Gemini 剩余额度 · 7 个账号")
+    XCTAssertEqual(en.subtitle(count: 7, visible: 5, membersOnly: true), "Gemini Quota · 5/7 paid accounts")
+    XCTAssertEqual(en.subtitle(count: 7, visible: 7, membersOnly: false), "Gemini Quota · 7 accounts")
+  }
+
+  @MainActor func testProfileNameAndMembersOnlyVisualRender() throws {
+    let base = String(decoding: fixture, as: UTF8.self)
+    func quota(_ email: String, tier: String) throws -> Quota {
+      let raw = base.replacingOccurrences(
+        of: #""email":"a@example.org""#,
+        with: #""email":"\#(email)","tier":"\#(tier)""#)
+      return try Quota.read(Data(raw.utf8), email: email)
+    }
+
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    m.fetchProfileName = { _ in nil }
+    m.accounts = [
+      Account(number: 1, email: "u1.studio@example.org", alias: "", active: true),
+      Account(number: 2, email: "p2.dev@example.org", alias: "", active: false),
+      Account(number: 3, email: "s3.trial@example.org", alias: "", active: false),
+      Account(number: 4, email: "f4.free@example.org", alias: "", active: false),
+    ]
+    m.quotas["u1.studio@example.org"] = try quota("u1.studio@example.org", tier: "Google AI Ultra")
+    m.quotas["p2.dev@example.org"] = try quota("p2.dev@example.org", tier: "Google AI Pro")
+    m.quotas["s3.trial@example.org"] = try quota("s3.trial@example.org", tier: "Starter")
+    m.quotas["f4.free@example.org"] = try quota("f4.free@example.org", tier: "Free")
+    m.profileNames = [
+      "u1.studio@example.org": "Alex Chen",
+      "p2.dev@example.org": "Jordan Rivera",
+      "s3.trial@example.org": "Taylor Wu",
+    ]
+
+    let allPrefs = UserDefaults(suiteName: UUID().uuidString)!
+    allPrefs.set(true, forKey: "compact")
+    allPrefs.set(true, forKey: "rings")
+    allPrefs.set(true, forKey: "mail")
+    allPrefs.set(false, forKey: "membersOnly")
+    allPrefs.set(AppLanguage.zh.rawValue, forKey: "language")
+
+    let paidPrefs = UserDefaults(suiteName: UUID().uuidString)!
+    paidPrefs.set(true, forKey: "compact")
+    paidPrefs.set(true, forKey: "rings")
+    paidPrefs.set(true, forKey: "mail")
+    paidPrefs.set(true, forKey: "membersOnly")
+    paidPrefs.set(AppLanguage.zh.rawValue, forKey: "language")
+
+    // 空状态场景：全是 Starter 账号且开启仅看会员
+    let emptyModel = Model(cacheURL: nil, defaults: UserDefaults(suiteName: UUID().uuidString)!)
+    emptyModel.fetchProfileName = { _ in nil }
+    emptyModel.accounts = [
+      Account(number: 1, email: "s1@example.org", alias: "", active: true),
+      Account(number: 2, email: "s2@example.org", alias: "", active: false),
+    ]
+    emptyModel.quotas["s1@example.org"] = try quota("s1@example.org", tier: "Starter")
+    emptyModel.quotas["s2@example.org"] = try quota("s2@example.org", tier: "Free")
+
+    for (targetModel, prefs, fileName) in [
+      (m, allPrefs, "agys-profile-all-zh.png"),
+      (m, paidPrefs, "agys-profile-members-zh.png"),
+      (emptyModel, paidPrefs, "agys-profile-members-empty-zh.png"),
+    ] {
+      let renderer = ImageRenderer(
+        content: Panel(model: targetModel)
+          .defaultAppStorage(prefs)
+          .background(.background)
+          .environment(\.colorScheme, .dark))
+      renderer.scale = 2
+      let rep = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+      XCTAssertEqual(rep.pixelsWide, 1000)
+      let out = NSTemporaryDirectory() + fileName
+      try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+      print(out)
+    }
   }
 }

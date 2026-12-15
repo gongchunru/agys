@@ -453,6 +453,7 @@ struct Panel: View {
   @AppStorage("compact") var compact = false
   @AppStorage("name") var name = true
   @AppStorage("mail") var mail = false
+  @AppStorage("membersOnly") var membersOnly = false
   @AppStorage("privacy") var privacy = false
   @AppStorage("rings") var rings = false
   @AppStorage("language") var language = AppLanguage.system.rawValue
@@ -462,6 +463,8 @@ struct Panel: View {
   @State var confirm = false
   @State var showingEditor = false
   @State var hoveredHint: String?
+  @State var toastMessage: String?
+  @State var toastTask: Task<Void, Never>?
   @State var toggled: Set<String>
   @State var cliWarningExpanded: Bool
   var l10n: L10n { L10n(language: language) }
@@ -487,16 +490,29 @@ struct Panel: View {
   }
   func displayName(for a: Account) -> String {
     let saved = UserDefaults.standard.string(forKey: key(a)) ?? ""
-    return saved.isEmpty ? a.name : saved
+    return saved.isEmpty ? model.defaultDisplayName(for: a) : saved
+  }
+  func showToast(_ message: String) {
+    toastTask?.cancel()
+    toastMessage = message
+    toastTask = Task {
+      try? await Task.sleep(for: .seconds(2.8))
+      guard !Task.isCancelled else { return }
+      toastMessage = nil
+    }
   }
   var body: some View {
     let t = l10n
+    let visibleAccounts = model.visibleAccounts(membersOnly: membersOnly)
     VStack(spacing: 12) {
       HStack(spacing: 10) {
         Image(systemName: "sparkles").font(.title2).foregroundStyle(.blue)
         VStack(alignment: .leading) {
           Text("agys").font(.title3.bold())
-          Text(t.subtitle(count: model.accounts.count)).font(.caption).foregroundStyle(.secondary)
+          Text(
+            t.subtitle(
+              count: model.accounts.count, visible: visibleAccounts.count, membersOnly: membersOnly)
+          ).font(.caption).foregroundStyle(.secondary)
         }
         Spacer()
         Button {
@@ -508,23 +524,43 @@ struct Panel: View {
             .contentShape(Rectangle())
         }.help(privacy ? t.tipShowPlain : t.tipMaskPrivacy)
         Button {
-          rings.toggle()
-        } label: {
-          ZStack {
-            Circle()
-              .stroke(Color.secondary.opacity(0.35), lineWidth: 1.6)
-            Circle()
-              .trim(from: 0, to: 0.72)
-              .stroke(
-                rings ? Color.blue : Color.primary,
-                style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
-              )
-              .rotationEffect(.degrees(-90))
+          withAnimation(.snappy(duration: 0.18)) {
+            rings.toggle()
           }
-          .frame(width: 14, height: 14)
+        } label: {
+          Group {
+            if rings {
+              ZStack {
+                Circle()
+                  .stroke(Color.secondary.opacity(0.35), lineWidth: 1.6)
+                Circle()
+                  .trim(from: 0, to: 0.72)
+                  .stroke(
+                    Color.blue,
+                    style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
+                  )
+                  .rotationEffect(.degrees(-90))
+              }
+              .frame(width: 14, height: 14)
+            } else {
+              VStack(alignment: .leading, spacing: 3.5) {
+                ZStack(alignment: .leading) {
+                  Capsule().fill(Color.secondary.opacity(0.35))
+                  Capsule().fill(Color.primary).frame(width: 10.5)
+                }
+                .frame(width: 14, height: 3.5)
+                ZStack(alignment: .leading) {
+                  Capsule().fill(Color.secondary.opacity(0.35))
+                  Capsule().fill(Color.primary).frame(width: 6.5)
+                }
+                .frame(width: 14, height: 3.5)
+              }
+              .frame(width: 14, height: 14)
+            }
+          }
           .frame(width: 22, height: 22)
           .contentShape(Rectangle())
-        }.help(rings ? t.tipSwitchToNumbers : t.tipSwitchToRings)
+        }.help(rings ? t.tipSwitchToBars : t.tipSwitchToRings)
         Button {
           compact.toggle()
           toggled.removeAll()
@@ -571,6 +607,7 @@ struct Panel: View {
           Toggle(t.menuRingMode, isOn: $rings)
           Toggle(t.menuShowName, isOn: $name)
           Toggle(t.menuShowEmail, isOn: $mail)
+          Toggle(t.menuMembersOnly, isOn: $membersOnly)
           Divider()
           Toggle(t.menuLockActiveAccount, isOn: $model.lockActiveAccount)
           Toggle(t.menuAutoCheckUpdates, isOn: $updater.autoCheckUpdates)
@@ -624,18 +661,39 @@ struct Panel: View {
       }
       if model.accounts.isEmpty && model.error == nil {
         Text(model.listing ? t.loadingAccounts : t.emptyAccounts).padding()
-      }
-      if !model.accounts.isEmpty {
+      } else if !model.accounts.isEmpty && visibleAccounts.isEmpty && membersOnly {
+        VStack(spacing: 8) {
+          Text(t.emptyMembersOnly)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+          Button(t.showAllAccounts) {
+            membersOnly = false
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 18)
+      } else if !visibleAccounts.isEmpty {
         // MenuBarExtra may initially propose only the header/footer height.
         // Give the scrolling fallback a real viewport and size the panel intrinsically.
         let limit = max(150, min(490, (NSScreen.main?.visibleFrame.height ?? 800) - 180))
         ViewThatFits(in: .vertical) {
-          rows.fixedSize(horizontal: false, vertical: true)
-          ScrollView { rows }.frame(height: limit)
+          rows(for: visibleAccounts).fixedSize(horizontal: false, vertical: true)
+          ScrollView { rows(for: visibleAccounts) }.frame(height: limit)
         }.frame(maxHeight: limit)
       }
       HStack(spacing: 8) {
-        if let hoveredHint {
+        if let toastMessage {
+          HStack(spacing: 4) {
+            Image(systemName: "checkmark.circle.fill")
+            Text(toastMessage)
+              .lineLimit(1)
+              .truncationMode(.tail)
+          }
+          .foregroundStyle(.blue)
+          Spacer(minLength: 0)
+        } else if let hoveredHint {
           Text(hoveredHint)
             .foregroundStyle(.primary)
             .lineLimit(1)
@@ -709,14 +767,15 @@ struct Panel: View {
         }
       }
   }
-  var rows: some View {
+  func rows(for accounts: [Account]) -> some View {
     let t = l10n
     return VStack(spacing: 7) {
-      ForEach(model.ordered) { a in
+      ForEach(accounts) { a in
         Row(
           model: model, account: a, expanded: isExpanded(a), name: name, mail: mail,
           privacy: privacy, rings: rings, l10n: t, nicknameKey: key(a),
           onHoverHint: { hint in hoveredHint = hint },
+          onCopyToast: { msg in showToast(msg) },
           toggleExpand: { toggleExpand(a) },
           onSwitch: { model.requestSelect(a) }
         ) { value in
@@ -740,6 +799,7 @@ struct Row: View {
   let l10n: L10n
   let nicknameKey: String
   let onHoverHint: (String?) -> Void
+  let onCopyToast: (String) -> Void
   let toggleExpand: () -> Void
   let onSwitch: () -> Void
   let edit: (String) -> Void
@@ -747,9 +807,12 @@ struct Row: View {
   var body: some View {
     let a = account
     let q = model.quotas[a.id]
-    let failed = (model.schedule[a.id]?.failures ?? 0) > 0
+    let issue = model.issues[a.id]
+    let failed = (model.schedule[a.id]?.failures ?? 0) > 0 || issue != nil
+    let needsVerify = issue?.needsVerification == true
+    let showVerifyPill = !expanded && q == nil && needsVerify
     let nickname = localName.wrappedValue
-    let displayName = nickname.isEmpty ? a.name : nickname
+    let displayName = nickname.isEmpty ? model.defaultDisplayName(for: a) : nickname
     let shownName = privacy ? Mask.name(displayName) : displayName
     let shownEmail = privacy ? Mask.email(a.email) : a.email
     VStack(spacing: 9) {
@@ -757,13 +820,7 @@ struct Row: View {
         Button {
           edit(nickname)
         } label: {
-          Text(String(format: "%02d", a.number)).font(
-            .system(size: 12, weight: .semibold, design: .rounded)
-          )
-          .frame(width: 30, height: 30).background(
-            a.active ? Color.blue : Color.secondary.opacity(0.14), in: Circle()
-          )
-          .foregroundStyle(a.active ? Color.white : Color.primary)
+          avatarBadge
         }.buttonStyle(.plain).help(l10n.tipEditNickname)
         HStack(spacing: 7) {
           if name || mail || q?.badge != nil {
@@ -789,23 +846,63 @@ struct Row: View {
             }
           }
           Spacer(minLength: 4)
-          if !expanded {
-            HStack(spacing: rings ? 10 : 8) {
+          if !expanded && !showVerifyPill {
+            HStack(spacing: 10) {
               if rings {
                 ringSlot("7d", q?.week)
                 ringSlot("5h", q?.hours)
               } else {
-                metricSlot("7d", labelWidth: 16, q?.week)
-                metricSlot("5h", labelWidth: 16, q?.hours)
+                barSlot("7d", q?.week)
+                barSlot("5h", q?.hours)
               }
             }.fixedSize()
           }
         }
         .contentShape(Rectangle())
         .onTapGesture(perform: toggleExpand)
-        if failed {
-          Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).help(
-            l10n.tipRefreshFailed)
+        if showVerifyPill, let issue {
+          Menu {
+            verifyMenuItems(for: issue, account: a)
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10))
+              Text(l10n.verifyBadge)
+                .font(.caption.weight(.semibold))
+              Image(systemName: "chevron.down")
+                .font(.system(size: 8.5, weight: .bold))
+                .opacity(0.75)
+            }
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.orange.opacity(0.14), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.orange.opacity(0.38), lineWidth: 0.75))
+            .contentShape(Capsule())
+          }
+          .buttonStyle(.plain)
+          .menuIndicator(.hidden)
+          .fixedSize()
+          .help(issue.message)
+        } else if failed && !(expanded && needsVerify) {
+          if let issue, issue.needsVerification {
+            Menu {
+              verifyMenuItems(for: issue, account: a)
+            } label: {
+              Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .frame(width: 20, height: 22)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(issue.message)
+          } else {
+            Image(systemName: "exclamationmark.triangle.fill")
+              .foregroundStyle(.orange)
+              .help(issue?.message ?? l10n.tipRefreshFailed)
+          }
         }
         Group {
           if model.busy.contains(a.id) {
@@ -848,17 +945,21 @@ struct Row: View {
           }
         }.frame(width: 60, alignment: .center)
         Button(action: toggleExpand) {
-          Image(systemName: "chevron.down")
+          // 不用 rotationEffect + 隐式动画：面板高度变化时旋转中的图层会错位。
+          // 换成两个固定符号，并切断从父视图继承的动画。
+          Image(systemName: expanded ? "chevron.up" : "chevron.down")
             .font(.system(size: 10.5, weight: .semibold))
             .foregroundStyle(.secondary)
-            .rotationEffect(.degrees(expanded ? 180 : 0))
-            .animation(.easeOut(duration: 0.16), value: expanded)
             .frame(width: 18, height: 22)
             .contentShape(Rectangle())
+            .transaction { $0.animation = nil }
         }.buttonStyle(.plain).help(expanded ? l10n.tipCollapseDetails : l10n.tipExpandDetails)
       }
       if expanded {
         Divider().opacity(0.45)
+        if let issue, issue.needsVerification {
+          verifyDetailCard(issue: issue, account: a)
+        }
         if let q, !q.groups.isEmpty {
           VStack(alignment: .leading, spacing: 10) {
             ForEach(q.groups) { group in
@@ -889,10 +990,20 @@ struct Row: View {
               }
             }
           }
-        } else {
-          HStack {
-            Text(model.busy.contains(a.id) ? l10n.loadingDetails : l10n.noDetailsYet)
-              .font(.caption).foregroundStyle(.secondary)
+        } else if issue?.needsVerification != true {
+          HStack(spacing: 6) {
+            if let issue {
+              Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+              Text(issue.message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+              Text(model.busy.contains(a.id) ? l10n.loadingDetails : l10n.noDetailsYet)
+                .font(.caption).foregroundStyle(.secondary)
+            }
             Spacer()
           }
         }
@@ -908,20 +1019,176 @@ struct Row: View {
         a.active ? Color.blue.opacity(0.09) : Color.primary.opacity(0.045),
         in: RoundedRectangle(cornerRadius: 13))
   }
-  func metricSlot(_ label: String, labelWidth: CGFloat, _ b: Bucket?) -> some View {
-    let tip = l10n.bucketTooltip(label, b)
-    return HStack(spacing: 3) {
-      Text(label)
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
-        .frame(width: labelWidth, alignment: .trailing)
-      Text(b.map { "\($0.percent)%" } ?? "—")
-        .fontWeight(.semibold)
-        .lineLimit(1)
-        .foregroundStyle((b?.percent ?? 100) < 20 ? Color.orange : .primary)
-        .frame(width: 42, alignment: .trailing)
+
+  /// 有头像（且未开隐私模式）显示头像，右下角带编号小角标；否则保持原来的数字圆圈。
+  @ViewBuilder private var avatarBadge: some View {
+    let a = account
+    if !privacy, let img = model.avatars[a.id] {
+      Image(nsImage: img)
+        .resizable().scaledToFill()
+        .frame(width: 30, height: 30)
+        .clipShape(Circle())
+        .overlay(Circle().strokeBorder(a.active ? Color.blue : Color.clear, lineWidth: 2))
+        .overlay(alignment: .bottomTrailing) {
+          Text(String(format: "%02d", a.number))
+            .font(.system(size: 8, weight: .bold, design: .rounded))
+            .padding(.horizontal, 3).padding(.vertical, 1)
+            .background(a.active ? Color.blue : Color.black.opacity(0.7), in: Capsule())
+            .foregroundStyle(.white)
+            .offset(x: 4, y: 3)
+        }
+    } else {
+      Text(String(format: "%02d", a.number)).font(
+        .system(size: 12, weight: .semibold, design: .rounded)
+      )
+      .frame(width: 30, height: 30).background(
+        a.active ? Color.blue : Color.secondary.opacity(0.14), in: Circle()
+      )
+      .foregroundStyle(a.active ? Color.white : Color.primary)
     }
+  }
+
+  private func copyToClipboard(_ text: String, toast: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+    onCopyToast(toast)
+  }
+
+  @ViewBuilder
+  private func verifyMenuItems(for issue: AccountIssue, account a: Account) -> some View {
+    Text(issue.message)
+    Divider()
+    if let url = issue.verifyURL {
+      Button(l10n.verifyOpenLink) {
+        NSWorkspace.shared.open(url)
+      }
+      Button(l10n.verifyCopyLink) {
+        copyToClipboard(url.absoluteString, toast: l10n.copiedVerifyLink)
+      }
+    } else {
+      let cli = Backend.cliCommandName
+      Button(l10n.verifyCopyCommand(a.number, cli: cli)) {
+        let cmd = "\(cli) \(a.number)"
+        copyToClipboard(cmd, toast: l10n.copiedCommand(cmd))
+      }
+      Button(l10n.verifyOpenGoogleSecurity) {
+        if let url = URL(string: "https://myaccount.google.com/security") {
+          NSWorkspace.shared.open(url)
+        }
+      }
+    }
+    Divider()
+    Button(l10n.verifyCopyError) {
+      copyToClipboard(issue.message, toast: l10n.copiedErrorDetails)
+    }
+    Button(l10n.verifyRetryRefresh) {
+      model.refresh(a)
+    }
+  }
+
+  private func verifyDetailCard(issue: AccountIssue, account a: Account) -> some View {
+    VStack(alignment: .leading, spacing: 7) {
+      HStack(alignment: .top, spacing: 6) {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .font(.caption)
+          .foregroundStyle(.orange)
+          .padding(.top, 2)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(l10n.verifyRequiredTitle)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.primary)
+          Text(issue.message)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+          if issue.verifyURL == nil {
+            Text(l10n.verifyNoURLHint(a.number, cli: Backend.cliCommandName))
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+        Spacer(minLength: 0)
+      }
+      HStack(spacing: 8) {
+        if let url = issue.verifyURL {
+          Button(l10n.verifyOpenLink) {
+            NSWorkspace.shared.open(url)
+          }
+          .buttonStyle(.bordered)
+          .tint(.orange)
+          .controlSize(.small)
+          Button(l10n.verifyCopyLink) {
+            copyToClipboard(url.absoluteString, toast: l10n.copiedVerifyLink)
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+        } else {
+          let cli = Backend.cliCommandName
+          Button(l10n.verifyCopyCommand(a.number, cli: cli)) {
+            let cmd = "\(cli) \(a.number)"
+            copyToClipboard(cmd, toast: l10n.copiedCommand(cmd))
+          }
+          .buttonStyle(.bordered)
+          .tint(.orange)
+          .controlSize(.small)
+          Button(l10n.verifyOpenGoogleSecurity) {
+            if let url = URL(string: "https://myaccount.google.com/security") {
+              NSWorkspace.shared.open(url)
+            }
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+        }
+        Spacer(minLength: 0)
+      }
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 8)
+    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+    .overlay(
+      RoundedRectangle(cornerRadius: 9)
+        .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75)
+    )
+  }
+  func barSlot(_ label: String, _ b: Bucket?) -> some View {
+    let tip = l10n.bucketTooltip(label, b)
+    let pct = b?.percent
+    let frac = pct.map { max(0, min(1, CGFloat($0) / 100)) } ?? 0
+    let fillColor = QuotaTone.color(pct)
+    return VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 2) {
+        Text(label)
+          .font(.system(size: 10.5))
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+        Spacer(minLength: 2)
+        Text(pct.map { "\($0)%" } ?? "—")
+          .font(.system(size: 11.5, weight: .semibold))
+          .monospacedDigit()
+          .lineLimit(1)
+          .foregroundStyle(pct == nil ? Color.secondary : (fillColor == .blue ? Color.primary : fillColor))
+      }
+      ZStack(alignment: .leading) {
+        if b == nil {
+          Capsule()
+            .strokeBorder(
+              Color.secondary.opacity(0.28),
+              style: StrokeStyle(lineWidth: 1, dash: [2.5, 2.5])
+            )
+        } else {
+          Capsule()
+            .fill(Color.secondary.opacity(0.20))
+          if frac > 0 {
+            Capsule()
+              .fill(fillColor)
+              .frame(width: max(4, 58 * frac))
+          }
+        }
+      }
+      .frame(width: 58, height: 4.5)
+    }
+    .frame(width: 58)
     .fixedSize()
     .contentShape(Rectangle())
     .onHover { hovering in onHoverHint(hovering ? tip : nil) }
@@ -935,7 +1202,7 @@ struct Row: View {
         .foregroundStyle(.secondary)
         .lineLimit(1)
         .frame(width: 16, alignment: .trailing)
-      QuotaRing(bucket: b, size: 32, lineWidth: 2.6, tint: .blue)
+      QuotaRing(bucket: b, size: 32, lineWidth: 2.6)
     }
     .frame(width: 53, alignment: .trailing)
     .fixedSize()
@@ -943,7 +1210,7 @@ struct Row: View {
     .onHover { hovering in onHoverHint(hovering ? tip : nil) }
     .help(tip)
   }
-  func gauge(_ b: Bucket, tint: Color) -> some View {
+  func gauge(_ b: Bucket, tint: Color = .blue) -> some View {
     let tip = l10n.bucketTooltip(b.title, b)
     let meta = l10n.resetBadge(b)
     return Group {
@@ -961,13 +1228,13 @@ struct Row: View {
           HStack(spacing: 4) {
             Text(b.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             Text("\(b.percent)%").font(.caption.weight(.semibold)).foregroundStyle(
-              b.percent < 20 ? Color.orange : .primary)
+              QuotaTone.color(b.percent, normal: .primary))
             Spacer(minLength: 4)
             Text(meta).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
           }
           GeometryReader { proxy in
             Capsule().fill(Color.secondary.opacity(0.18)).overlay(alignment: .leading) {
-              Capsule().fill(b.percent < 20 ? Color.orange : tint)
+              Capsule().fill(QuotaTone.color(b.percent, normal: tint))
                 .frame(width: proxy.size.width * CGFloat(b.percent) / 100)
             }
           }.frame(height: 5)
@@ -980,17 +1247,26 @@ struct Row: View {
   }
 }
 
+/// 剩余额度着色：≤10% 红，≤30% 橙，其余用传入的常态色（默认蓝）。阈值固定，不提供配置。
+enum QuotaTone {
+  static func color(_ percent: Int?, normal: Color = .blue) -> Color {
+    guard let percent else { return .secondary }
+    if percent <= 10 { return .red }
+    if percent <= 30 { return .orange }
+    return normal
+  }
+}
+
 struct QuotaRing: View {
   let bucket: Bucket?
   let size: CGFloat
   let lineWidth: CGFloat
-  let tint: Color
+  var tint: Color = .blue
 
   var body: some View {
     let pct = bucket?.percent
     let frac = pct.map { max(0, min(1, CGFloat($0) / 100)) } ?? 0
-    let low = (pct ?? 100) < 20
-    let color: Color = low ? .orange : tint
+    let color = QuotaTone.color(pct, normal: tint)
     let valueText = pct.map { "\($0)" } ?? "—"
     let fontSize = (pct ?? 0) >= 100 ? size * 0.28 : size * 0.33
     ZStack {
@@ -1012,7 +1288,7 @@ struct QuotaRing: View {
       }
       Text(valueText)
         .font(.system(size: fontSize, weight: .bold, design: .rounded))
-        .foregroundStyle(bucket == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(low ? Color.orange : .primary))
+        .foregroundStyle(bucket == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(color == tint ? Color.primary : color))
         .lineLimit(1)
         .minimumScaleFactor(0.8)
     }

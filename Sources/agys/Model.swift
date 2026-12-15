@@ -16,6 +16,12 @@ import SwiftUI
   var preflightSwitch: @Sendable (String) async -> SwitchPreflight = { target in
     await CLISessionMonitor.preflightSwitch(targetEmail: target)
   }
+  var fetchProfileName: @Sendable (String) async -> String? = { email in
+    await ProfileNameResolver.fetchDisplayName(for: email)
+  }
+  var fetchAvatar: @Sendable (String) async -> Data? = { email in
+    await ProfileNameResolver.fetchAvatar(for: email)
+  }
   var terminateCLI: @Sendable ([Int32]) async -> Set<Int32> = { pids in
     await CLISessionMonitor.terminate(pids)
   }
@@ -34,8 +40,13 @@ import SwiftUI
 
   var accounts: [Account] = []
   var quotas: [String: Quota] = [:]
+  var profileNames: [String: String] = [:]
+  var avatars: [String: NSImage] = [:]
+  private var avatarFetching: Set<String> = []
+  var issues: [String: AccountIssue] = [:]
   var schedule: [String: Schedule] = [:]
   var busy: Set<String> = []
+  private var profileFetching: Set<String> = []
   var queuedIDs: Set<String> = []
   var batchTotal = 0
   var batchDone = 0
@@ -93,6 +104,24 @@ import SwiftUI
   var active: Account? { accounts.first(where: \.active) }
   var ordered: [Account] { accounts.filter(\.active) + accounts.filter { !$0.active } }
 
+  func visibleAccounts(membersOnly: Bool) -> [Account] {
+    guard membersOnly else { return ordered }
+    return ordered.filter { a in
+      guard let badge = quotas[a.id]?.badge else { return true }
+      return badge.isPaidMember
+    }
+  }
+
+  func defaultDisplayName(for account: Account) -> String {
+    if !account.alias.isEmpty { return account.alias }
+    if let profile = profileNames[account.id]?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !profile.isEmpty
+    {
+      return profile
+    }
+    return account.handle
+  }
+
   func isPinned(_ account: Account) -> Bool {
     guard lockActiveAccount, let pinnedEmail else { return false }
     return pinnedEmail.caseInsensitiveCompare(account.email) == .orderedSame
@@ -116,6 +145,7 @@ import SwiftUI
     if let cacheURL, let snap = QuotaCache.load(from: cacheURL) {
       accounts = snap.accounts
       quotas = snap.quotas
+      profileNames = snap.profileNames ?? [:]
       for (id, quota) in snap.quotas {
         schedule[id] = Schedule(attempted: quota.updated, failures: 0)
       }
@@ -127,9 +157,48 @@ import SwiftUI
 
   private func persistCache() {
     guard let cacheURL else { return }
-    let snapshot = QuotaCache.Snapshot(accounts: accounts, quotas: quotas, savedAt: Date())
+    let snapshot = QuotaCache.Snapshot(
+      accounts: accounts, quotas: quotas, profileNames: profileNames, savedAt: Date())
     Task.detached(priority: .utility) {
       QuotaCache.save(snapshot, to: cacheURL)
+    }
+  }
+
+  private func ensureProfileName(for a: Account, force: Bool = false) {
+    guard force || profileNames[a.id] == nil else { return }
+    guard profileFetching.insert(a.id).inserted else { return }
+    let fetcher = fetchProfileName
+    Task {
+      defer { profileFetching.remove(a.id) }
+      if let name = await fetcher(a.email),
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard accounts.contains(where: { $0.id == a.id }) else { return }
+        if profileNames[a.id] != clean {
+          profileNames[a.id] = clean
+          persistCache()
+        }
+      }
+    }
+  }
+
+  /// 头像：先读磁盘缓存，没有再联网拉一次；失败则保持数字圆圈。
+  private func ensureAvatar(for a: Account) {
+    guard avatars[a.id] == nil else { return }
+    if let data = AvatarStore.load(for: a.email), let img = NSImage(data: data) {
+      avatars[a.id] = img
+      return
+    }
+    guard avatarFetching.insert(a.id).inserted else { return }
+    let fetcher = fetchAvatar
+    Task {
+      defer { avatarFetching.remove(a.id) }
+      guard let data = await fetcher(a.email), let img = NSImage(data: data),
+        accounts.contains(where: { $0.id == a.id })
+      else { return }
+      AvatarStore.save(data, for: a.email)
+      avatars[a.id] = img
     }
   }
 
@@ -157,6 +226,12 @@ import SwiftUI
         _ = try await run(action)
         if action.first == "rm", action.count > 1 {
           quotas[action[1]] = nil
+          profileNames[action[1]] = nil
+          if let gone = accounts.first(where: { $0.id == action[1] }) {
+            AvatarStore.remove(for: gone.email)
+          }
+          avatars[action[1]] = nil
+          issues[action[1]] = nil
           schedule[action[1]] = nil
           removeFromQueue(id: action[1])
           if let pinned = pinnedEmail, pinned.caseInsensitiveCompare(action[1]) == .orderedSame {
@@ -194,6 +269,8 @@ import SwiftUI
       accounts = parsed
       let valid = Set(parsed.map(\.id))
       quotas = quotas.filter { valid.contains($0.key) }
+      profileNames = profileNames.filter { valid.contains($0.key) }
+      issues = issues.filter { valid.contains($0.key) }
       schedule = schedule.filter { valid.contains($0.key) }
       let staleQueued = queue.map(\.id).filter { !valid.contains($0) }
       for id in staleQueued { removeFromQueue(id: id) }
@@ -213,6 +290,10 @@ import SwiftUI
       self.error = nil
       persistCache()
       refreshDue(all: all, retryFailed: retryFailed)
+      for a in parsed where profileNames[a.id] == nil {
+        ensureProfileName(for: a)
+      }
+      for a in parsed { ensureAvatar(for: a) }
     } catch Failure.cliNotFound {
       self.error = .cliNotFound
     } catch {
@@ -286,11 +367,13 @@ import SwiftUI
     removeFromQueue(id: a.id)
     guard busy.insert(a.id).inserted else { return }
     Task {
-      await fetchQuota(for: a, alreadyBusy: true)
+      await fetchQuota(for: a, alreadyBusy: true, refreshProfile: true)
     }
   }
 
-  private func fetchQuota(for a: Account, alreadyBusy: Bool = false) async {
+  private func fetchQuota(
+    for a: Account, alreadyBusy: Bool = false, refreshProfile: Bool = false
+  ) async {
     if !alreadyBusy {
       guard switching != a.id, busy.insert(a.id).inserted else { return }
     }
@@ -301,8 +384,16 @@ import SwiftUI
     do {
       let data = try await run(["usage", a.email, "--json"])
       quotas[a.id] = try Quota.read(data, email: a.email)
+      issues[a.id] = nil
       schedule[a.id, default: Schedule()].failures = 0
       persistCache()
+      ensureProfileName(for: a, force: refreshProfile)
+    } catch Failure.accountIssue(let issue) {
+      issues[a.id] = issue
+      schedule[a.id, default: Schedule()].failures += 1
+    } catch Failure.commandFailed(_, let message) {
+      issues[a.id] = AccountIssue.parse(message: message)
+      schedule[a.id, default: Schedule()].failures += 1
     } catch {
       schedule[a.id, default: Schedule()].failures += 1
     }
