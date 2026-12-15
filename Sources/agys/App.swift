@@ -210,9 +210,7 @@ struct PanelToggleGuard {
 
   private func observeStatusIcon() {
     withObservationTracking {
-      let id = model.active?.id ?? ""
-      let value = model.quotas[id]?.minPercent
-      let failed = (model.schedule[id]?.failures ?? 0) > 0
+      let (value, failed) = model.statusSummary
       let symbol =
         failed
         ? "exclamationmark.triangle"

@@ -4,7 +4,7 @@
 
 轻量级原生 macOS 15+ 菜单栏应用，用于查看多账号 Gemini 剩余额度、按需展开全部模型分项额度，并支持一键切换账号。
 
-`agys` 仅提供独立实现的 SwiftUI / AppKit 菜单栏前端界面，不包含任何第三方登录或接口源码，运行时通过调用你本机已安装的 `agyx` CLI 完成账号列表、额度查询与切换操作。
+`agys` 仅提供独立实现的 SwiftUI / AppKit 菜单栏前端界面，不包含任何第三方登录或接口源码，运行时通过调用你本机已安装的 `agys` CLI（旧名 `agyx`，仍兼容识别） 完成账号列表、额度查询与切换操作。
 
 ## 界面预览
 
@@ -36,24 +36,25 @@
 
 ### 多账号防串号与多语言
 - **切号前风险确认与原生进程精准识别**：点击切换账号前通过 `Darwin/libproc` 与日志头扫描实时检测 `Antigravity` 桌面端及运行中的 `agy` 终端进程（精准过滤已在目标账号下的会话），弹出确认框提醒中断风险（默认取消不切）；切号后横幅分级展示已确认旧账号与未知会话，混合列表下提供「关闭旧账号」避免误杀未知终端。
-- **可选账号锁定（防旧终端覆写）**：在 `•••` 菜单开启**「锁定当前账号（防旧终端覆写）」**后，每 10 秒纯本地校验 Keychain（不请求远端额度接口），被旧 `agy` 刷新 token 覆写时自动恢复锁定账号，同时兼容终端主动 `agyx use` 切号。
+- **可选账号锁定（防旧终端覆写）**：在 `•••` 菜单开启**「锁定当前账号（防旧终端覆写）」**后，每 10 秒纯本地校验 Keychain（不请求远端额度接口），被旧 `agy` 刷新 token 覆写时自动恢复锁定账号，同时兼容终端主动 `agys use` 切号。
 - **中英文双语**：默认跟随 macOS 系统语言（English / 简体中文），可在 `•••` 菜单实时热切换。
 - **内置应用内自动更新**：每 12 小时静默检查 GitHub Releases（也可在 `•••` 菜单手动点击检查更新），点击「更新并重启」后自动下载 Universal 压缩包，完成 SHA-256、Bundle ID 与签名校验后原子替换并重启新版（失败自动回滚）。
 
 ## 环境要求
 
 - macOS 15.0 及以上（Apple Silicon 与 Intel 通用）
-- 本机已安装可用的 `agyx` CLI（支持 `ls`、`usage <account> --json`、`use`、`add`、`import`、`rm` 子命令）
+- 本机已安装可用的 `agys` CLI（旧名 `agyx`；支持 `ls`、`usage <account> --json`、`use`、`add`、`import`、`rm` 子命令）
 - Xcode 16+ / Swift 6.0+（仅源码编译时需要）
 
-`agys` 按以下顺序自动探测 CLI 路径：
+`agys` 按以下顺序自动探测 CLI 路径（旧名 `agyx` 排在 `agys` 之后）：
 
 1. 环境变量 `AGYS_CLI`（如已设置）
-2. `~/.local/bin/agyx`
-3. `/opt/homebrew/bin/agyx`
-4. `/usr/local/bin/agyx`
-5. `/Applications/Agyx.app/Contents/MacOS/agyx`
-6. `$PATH` 中的 `agyx`
+2. `~/.local/bin/agys`，其次 `~/.local/bin/agys-cli`
+3. `/opt/homebrew/bin/agys`、`/usr/local/bin/agys`
+4. 旧名：`~/.local/bin/agyx`、`/opt/homebrew/bin/agyx`、`/usr/local/bin/agyx`、`/Applications/Agyx.app/Contents/MacOS/agyx`
+5. `$PATH` 中的 `agys` / `agyx`
+
+> **只有一个账号，菜单栏却只显示 `—`？** 菜单栏跟随 `agys ls` 里带 `*` 的账号（即 `agy` 当前登录的账号）。若没有任何账号带 `*`（比如只执行过 `add`），会退回显示所有账号里最低的剩余额度。执行 `agys use 1` 可把该账号设为当前账号。
 
 ## 安装方式
 
@@ -100,7 +101,7 @@ open ~/Applications/agys.app
   - **左侧圆形编号**：点击编辑本地昵称（留空恢复默认）
   - **账号卡片或最右侧箭头**：单独展开 / 收起该账号的全部模型分项额度
   - **行内刷新按钮**：仅刷新当前这一账号
-  - **切换按钮**：调用 `agyx use` 切换当前激活账号
+  - **切换按钮**：调用 `agys use` 切换当前激活账号
 
 ## 许可证
 

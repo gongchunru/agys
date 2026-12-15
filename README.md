@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 A lightweight native macOS 15+ menu bar app for monitoring multi-account Gemini remaining quota, expanding full per-model breakdowns on demand, and switching accounts in one click.
 
-`agys` is an independent SwiftUI / AppKit menu bar frontend. It bundles no third-party login or API source code, and delegates account listing, usage queries, and account switching to your locally installed `agyx` CLI.
+`agys` is an independent SwiftUI / AppKit menu bar frontend. It bundles no third-party login or API source code, and delegates account listing, usage queries, and account switching to your locally installed `agys` CLI (formerly named `agyx`; the legacy name is still detected).
 
 ## Preview
 
@@ -36,24 +36,25 @@ A lightweight native macOS 15+ menu bar app for monitoring multi-account Gemini 
 
 ### Multi-Account Safety & Localization
 - **Pre-switch confirmation & fast CLI conflict detection**: Before switching accounts, `agys` probes running `Antigravity` desktop instances and active `agy` CLI sessions via native `Darwin/libproc` + log-head inspection (filtering out sessions already using the target account) and prompts for confirmation (default: cancel). After switching, an expandable tiered banner distinguishes confirmed other-account sessions from unknown ones, with a safe **Close Old** action to avoid closing unknown sessions by mistake.
-- **Optional active account lock**: Enable **Lock Active Account (Anti-Overwrite)** in the `•••` menu to run a local-only 10-second Keychain guard (no remote quota requests) that restores the locked account if an older `agy` CLI overwrites Keychain during token refresh, while still following explicit `agyx use` switches.
+- **Optional active account lock**: Enable **Lock Active Account (Anti-Overwrite)** in the `•••` menu to run a local-only 10-second Keychain guard (no remote quota requests) that restores the locked account if an older `agy` CLI overwrites Keychain during token refresh, while still following explicit `agys use` switches.
 - **Bilingual UI**: Supports English and Simplified Chinese, following the macOS system language by default with live switching in the `•••` menu.
 - **Built-in auto-updates**: Checks GitHub Releases automatically every 12 hours (or manually via the `•••` menu), downloads the Universal `.zip`, verifies its SHA-256 checksum, bundle identity, and code signature, and replaces & relaunches `agys.app` in place with rollback protection.
 
 ## Requirements
 
 - macOS 15.0 or later (Apple Silicon & Intel Universal)
-- Locally installed `agyx` CLI supporting `ls`, `usage <account> --json`, `use`, `add`, `import`, and `rm`
+- Locally installed `agys` CLI (legacy name: `agyx`) supporting `ls`, `usage <account> --json`, `use`, `add`, `import`, and `rm`
 - Xcode 16+ / Swift 6.0+ (only required when building from source)
 
-`agys` automatically locates `agyx` in the following order:
+`agys` automatically locates the CLI in the following order (the legacy `agyx` name is tried after `agys`):
 
 1. `AGYS_CLI` environment variable (if set)
-2. `~/.local/bin/agyx`
-3. `/opt/homebrew/bin/agyx`
-4. `/usr/local/bin/agyx`
-5. `/Applications/Agyx.app/Contents/MacOS/agyx`
-6. `agyx` in `$PATH`
+2. `~/.local/bin/agys`, then `~/.local/bin/agys-cli`
+3. `/opt/homebrew/bin/agys`, `/usr/local/bin/agys`
+4. Legacy: `~/.local/bin/agyx`, `/opt/homebrew/bin/agyx`, `/usr/local/bin/agyx`, `/Applications/Agyx.app/Contents/MacOS/agyx`
+5. `agys` / `agyx` in `$PATH`
+
+> **Menu bar shows `—` with a single account?** The menu bar follows the account marked `*` in `agys ls` (the one `agy` is currently signed in with). If none is marked — e.g. you only ran `add` — it falls back to the lowest remaining quota across all accounts. Run `agys use 1` to make an account current.
 
 ## Installation
 
@@ -100,7 +101,7 @@ open ~/Applications/agys.app
   - **Number badge**: Click to set a local nickname (leave empty to restore default)
   - **Row body or chevron**: Expand or collapse per-model breakdown for that account
   - **Row refresh icon**: Refresh that account only
-  - **Switch button**: Switch active account via `agyx use`
+  - **Switch button**: Switch active account via `agys use`
 
 ## License
 

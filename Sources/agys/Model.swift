@@ -102,6 +102,17 @@ import SwiftUI
   }
 
   var active: Account? { accounts.first(where: \.active) }
+
+  /// 菜单栏显示用：有当前账号（ls 里带 * 的）就用它；
+  /// 否则（还没执行过 use、或 agy 登录的不是已保存账号）退回所有账号里最低的剩余额度。
+  var statusSummary: (percent: Int?, failed: Bool) {
+    if let a = active {
+      return (quotas[a.id]?.minPercent, (schedule[a.id]?.failures ?? 0) > 0)
+    }
+    let percents = accounts.compactMap { quotas[$0.id]?.minPercent }
+    let anyFailed = accounts.contains { (schedule[$0.id]?.failures ?? 0) > 0 }
+    return (percents.min(), percents.isEmpty && anyFailed)
+  }
   var ordered: [Account] { accounts.filter(\.active) + accounts.filter { !$0.active } }
 
   func visibleAccounts(membersOnly: Bool) -> [Account] {

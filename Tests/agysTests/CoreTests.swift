@@ -255,6 +255,22 @@ extension CoreTests {
       XCTAssertGreaterThan(host.intrinsicContentSize.height, 300)
     }
   }
+  @MainActor func testStatusSummaryFallsBackWhenNoActiveAccount() throws {
+    let m = Model(cacheURL: nil)
+    let json = { (email: String, f: Double) in
+      #"[{"email":"\#(email)","tier":"Google AI Pro","groups":[{"displayName":"Gemini Models","buckets":[{"window":"weekly","remainingFraction":\#(f)}]}]}]"#
+    }
+    let a = Account(number: 1, email: "a@example.org", alias: "", active: false)
+    let b = Account(number: 2, email: "b@example.org", alias: "", active: false)
+    m.accounts = [a, b]
+    XCTAssertNil(m.statusSummary.percent)
+    m.quotas[a.id] = try Quota.read(Data(json(a.email, 0.8).utf8), email: a.email)
+    m.quotas[b.id] = try Quota.read(Data(json(b.email, 0.4).utf8), email: b.email)
+    // 没有带 * 的当前账号：取所有账号里最低值，而不是显示 —
+    XCTAssertEqual(m.statusSummary.percent, 40)
+    m.accounts = [Account(number: 1, email: a.email, alias: "", active: true), b]
+    XCTAssertEqual(m.statusSummary.percent, 80)
+  }
   @MainActor func testMenuBarIconRender() throws {
     let cases = [
       ("sparkles", "93%", "agys-menubar-normal.png"),
