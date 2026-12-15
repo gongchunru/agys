@@ -1157,4 +1157,107 @@ extension CoreTests {
     XCTAssertEqual(calls, [["use", "b@example.org"], ["ls"]])
     XCTAssertEqual(m.active?.email, "b@example.org")
   }
+
+  func testExtractLoggedInEmailFromLogDataAndHeadLimit() throws {
+    let applyLog = Data(
+      "I1215 11:26:43.207280 1 server_oauth.go:322] applyAuthResult: email=a@example.org, authMethod=consumer\n"
+        .utf8)
+    XCTAssertEqual(CLISessionMonitor.extractLoggedInEmail(fromLogData: applyLog), "a@example.org")
+
+    let multiLog = Data(
+      """
+      I1215 11:26:43.207280 1 server_oauth.go:322] applyAuthResult: email=a@example.org, authMethod=consumer
+      I1215 11:26:43.207543 1 server_oauth.go:340] OAuth: authenticated successfully as b@example.org
+      """
+      .utf8)
+    XCTAssertEqual(CLISessionMonitor.extractLoggedInEmail(fromLogData: multiLog), "b@example.org")
+
+    let emptyLog = Data("I1204 08:31:05.188774 142 auth.go:157] ChainedAuth: authenticated via keyring\n".utf8)
+    XCTAssertNil(CLISessionMonitor.extractLoggedInEmail(fromLogData: emptyLog))
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // 认证记录在 32 KB 头部内：命中且 definitive = true
+    let shortFile = dir.appendingPathComponent("short.log")
+    try (Data(repeating: 0x20, count: 128) + applyLog).write(to: shortFile)
+    let hit = CLISessionMonitor.extractLoggedInEmail(fromLogPath: shortFile.path)
+    XCTAssertEqual(hit.email, "a@example.org")
+    XCTAssertTrue(hit.definitive)
+
+    // 文件较小且尚无邮箱：definitive = false（允许后续重扫）
+    let tinyPendingFile = dir.appendingPathComponent("pending.log")
+    try Data("starting up\n".utf8).write(to: tinyPendingFile)
+    let pending = CLISessionMonitor.extractLoggedInEmail(fromLogPath: tinyPendingFile.path)
+    XCTAssertNil(pending.email)
+    XCTAssertFalse(pending.definitive)
+
+    // 超过 maxBytes 且前部无邮箱：只读头部返回 nil 且 definitive = true
+    let longFile = dir.appendingPathComponent("long.log")
+    let padding = Data(repeating: UInt8(ascii: "x"), count: 40_000)
+    try (padding + applyLog).write(to: longFile)
+    let truncated = CLISessionMonitor.extractLoggedInEmail(fromLogPath: longFile.path)
+    XCTAssertNil(truncated.email)
+    XCTAssertTrue(truncated.definitive)
+  }
+
+  @MainActor func testLockedAccountSuppressesUnknownOnlyWarningAndTerminatesConfirmedOnly() async throws {
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    let listA = "* 1  a@example.org\n  2  b@example.org"
+    let listB = "  1  a@example.org\n* 2  b@example.org"
+    m.accounts = Account.parse(Data(listA.utf8))
+    for a in m.accounts { m.schedule[a.id] = Schedule(attempted: Date()) }
+    m.lockActiveAccount = true
+
+    let unknownOnly = RunningCLISession(
+      pid: 2001, ppid: 1, tty: "ttys001", startedAt: Date(), email: nil)
+    let confirmedOther = RunningCLISession(
+      pid: 2002, ppid: 1, tty: "ttys002", startedAt: Date(), email: "a@example.org")
+
+    m.run = { _ in Data(listB.utf8) }
+    m.detectRunningCLI = { _ in [unknownOnly] }
+    m.select(m.accounts[1])
+    for _ in 0..<100 where m.switching != nil || m.listing || m.active?.email != "b@example.org" {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertTrue(
+      m.cliWarningSessions.isEmpty,
+      "when account lock is enabled and no confirmed conflict exists, unknown-only sessions should not trigger warning banner")
+
+    var terminatedBatches: [[Int32]] = []
+    m.terminateCLI = { pids in
+      await MainActor.run { terminatedBatches.append(pids) }
+      return Set(pids)
+    }
+    m.cliWarningSessions = [unknownOnly, confirmedOther]
+    m.terminateConflictingCLISessions()
+    for _ in 0..<100 where !m.terminatingPIDs.isEmpty || m.cliWarningSessions.count == 2 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(terminatedBatches, [[2002]])
+    XCTAssertEqual(m.cliWarningSessions, [unknownOnly])
+  }
+
+  func testTieredCLIWarningAndSwitchConfirmLocalization() {
+    let zh = L10n(en: false)
+    let en = L10n(en: true)
+
+    XCTAssertEqual(zh.cliWarningTitle(confirmed: 3, unknown: 0), "检测到 3 个旧账号 agy 会话")
+    XCTAssertEqual(zh.cliWarningTitle(confirmed: 3, unknown: 1), "检测到 3 个旧账号 agy 会话（另有 1 个未知）")
+    XCTAssertEqual(en.cliWarningTitle(confirmed: 1, unknown: 0), "1 other-account agy session detected")
+    XCTAssertEqual(en.cliWarningTitle(confirmed: 2, unknown: 1), "2 other-account agy sessions (+1 unknown)")
+
+    let mixedImpact = SwitchPreflight(
+      antigravityRunning: false,
+      runningCLISessions: [
+        RunningCLISession(pid: 101, ppid: 1, tty: "ttys001", startedAt: nil, email: "a@example.org"),
+        RunningCLISession(pid: 102, ppid: 1, tty: "ttys002", startedAt: nil, email: nil),
+      ])
+    XCTAssertTrue(zh.switchConfirmMessage(mixedImpact, locked: true).contains("1 个旧账号"))
+    XCTAssertTrue(zh.switchConfirmMessage(mixedImpact, locked: true).contains("1 个未知"))
+    XCTAssertTrue(en.switchConfirmMessage(mixedImpact, locked: false).contains("1 other-account"))
+    XCTAssertTrue(en.switchConfirmMessage(mixedImpact, locked: false).contains("1 unknown"))
+  }
 }

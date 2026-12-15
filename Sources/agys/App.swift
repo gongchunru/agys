@@ -614,6 +614,7 @@ struct Panel: View {
           l10n: t,
           expanded: $cliWarningExpanded,
           onCloseOne: { model.terminateCLISession($0) },
+          onCloseConflicting: { model.terminateConflictingCLISessions() },
           onCloseAll: { model.terminateAllCLISessions() },
           onDismiss: {
             cliWarningExpanded = false
@@ -1086,11 +1087,29 @@ struct CLIWarningBanner: View {
   let l10n: L10n
   @Binding var expanded: Bool
   let onCloseOne: (RunningCLISession) -> Void
+  let onCloseConflicting: () -> Void
   let onCloseAll: () -> Void
   let onDismiss: () -> Void
 
-  private var isClosingAll: Bool {
-    !sessions.isEmpty && sessions.allSatisfy { terminatingPIDs.contains($0.pid) }
+  private var confirmedSessions: [RunningCLISession] {
+    sessions.filter(\.isConfirmedConflict)
+  }
+
+  private var unknownCount: Int {
+    sessions.count - confirmedSessions.count
+  }
+
+  private var hasMixedSessions: Bool {
+    !confirmedSessions.isEmpty && unknownCount > 0
+  }
+
+  private var orderedSessions: [RunningCLISession] {
+    confirmedSessions + sessions.filter { !$0.isConfirmedConflict }
+  }
+
+  private var isClosingBatch: Bool {
+    let targets = hasMixedSessions ? confirmedSessions : sessions
+    return !targets.isEmpty && targets.allSatisfy { terminatingPIDs.contains($0.pid) }
   }
 
   var body: some View {
@@ -1101,7 +1120,7 @@ struct CLIWarningBanner: View {
           .foregroundStyle(.orange)
           .padding(.top, 2)
         VStack(alignment: .leading, spacing: 2) {
-          Text(l10n.cliWarningTitle(sessions.count))
+          Text(l10n.cliWarningTitle(confirmed: confirmedSessions.count, unknown: unknownCount))
             .font(.callout.weight(.medium))
             .lineLimit(1)
             .truncationMode(.tail)
@@ -1128,13 +1147,21 @@ struct CLIWarningBanner: View {
           }
           .buttonStyle(.plain)
 
-          Button(isClosingAll ? l10n.cliWarningClosing : l10n.cliWarningCloseAll) {
-            onCloseAll()
+          Button(
+            isClosingBatch
+              ? l10n.cliWarningClosing
+              : (hasMixedSessions ? l10n.cliWarningCloseConflicting : l10n.cliWarningCloseAll)
+          ) {
+            if hasMixedSessions {
+              onCloseConflicting()
+            } else {
+              onCloseAll()
+            }
           }
           .buttonStyle(.bordered)
           .tint(.orange)
           .controlSize(.small)
-          .disabled(isClosingAll)
+          .disabled(isClosingBatch)
 
           Button {
             onDismiss()
@@ -1153,7 +1180,7 @@ struct CLIWarningBanner: View {
       if expanded {
         Divider().overlay(Color.orange.opacity(0.22))
         let list = VStack(alignment: .leading, spacing: 5) {
-          ForEach(sessions) { session in
+          ForEach(orderedSessions) { session in
             let closing = terminatingPIDs.contains(session.pid)
             let started = session.startedText()
             HStack(spacing: 6) {
@@ -1173,6 +1200,11 @@ struct CLIWarningBanner: View {
                   .foregroundStyle(.secondary)
                   .lineLimit(1)
                   .truncationMode(.middle)
+              } else {
+                Text(l10n.cliUnknownAccount)
+                  .font(.caption2)
+                  .foregroundStyle(.tertiary)
+                  .lineLimit(1)
               }
               Spacer(minLength: 4)
               if !started.isEmpty {

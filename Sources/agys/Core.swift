@@ -367,6 +367,11 @@ struct RunningCLISession: Identifiable, Equatable, Sendable {
 
   var id: Int32 { pid }
 
+  var isConfirmedConflict: Bool {
+    guard let email else { return false }
+    return !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
   func startedText(now: Date = Date()) -> String {
     guard let startedAt else { return "" }
     let cal = Calendar.current
@@ -390,6 +395,47 @@ enum CLISessionMonitor {
     let child: Int32?
     let email: String?
   }
+
+  private struct SessionCacheKey: Hashable {
+    let pid: Int32
+    let startedAtSec: UInt64
+  }
+
+  private struct SessionCacheValue {
+    let email: String?
+    let definitive: Bool
+  }
+
+  private final class SessionEmailCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [SessionCacheKey: SessionCacheValue] = [:]
+
+    func lookup(_ key: SessionCacheKey) -> SessionCacheValue? {
+      lock.lock()
+      defer { lock.unlock() }
+      return entries[key]
+    }
+
+    func store(_ value: SessionCacheValue, for key: SessionCacheKey) {
+      lock.lock()
+      entries[key] = value
+      lock.unlock()
+    }
+
+    func prune(keeping alivePIDs: Set<Int32>) {
+      lock.lock()
+      entries = entries.filter { alivePIDs.contains($0.key.pid) }
+      lock.unlock()
+    }
+  }
+
+  private static let emailCache = SessionEmailCache()
+  static let logHeadReadLimit = 32_768
+  private static let cliLogPathMarker = "/.gemini/antigravity-cli/log/"
+  private static let logEmailMarkers = [
+    "applyAuthResult: email=",
+    "authenticated successfully as ",
+  ]
 
   private static func makePSDateFormatter() -> DateFormatter {
     let df = DateFormatter()
@@ -527,12 +573,251 @@ enum CLISessionMonitor {
     return SwitchPreflight(antigravityRunning: desktopRunning, runningCLISessions: sessions)
   }
 
+  static func extractLoggedInEmail(fromLogData data: Data) -> String? {
+    guard !data.isEmpty else { return nil }
+    let text = String(decoding: data, as: UTF8.self)
+    var bestMatch: (upperBound: String.Index, email: String)?
+    for marker in logEmailMarkers {
+      guard let range = text.range(of: marker, options: .backwards) else { continue }
+      let suffix = text[range.upperBound...]
+      let token = suffix.prefix { ch in
+        ch != "," && !ch.isWhitespace && !ch.isNewline
+      }
+      let candidate = String(token).trimmingCharacters(in: .whitespacesAndNewlines)
+      guard isValidEmail(candidate) else { continue }
+      if bestMatch == nil || range.upperBound > bestMatch!.upperBound {
+        bestMatch = (range.upperBound, candidate)
+      }
+    }
+    return bestMatch?.email
+  }
+
+  static func extractLoggedInEmail(
+    fromLogPath path: String,
+    maxBytes: Int = logHeadReadLimit
+  ) -> (email: String?, definitive: Bool) {
+    guard let handle = FileHandle(forReadingAtPath: path) else { return (nil, false) }
+    defer { try? handle.close() }
+    guard let data = try? handle.read(upToCount: max(0, maxBytes)) else { return (nil, false) }
+    if let email = extractLoggedInEmail(fromLogData: data) {
+      return (email, true)
+    }
+    return (nil, data.count >= maxBytes)
+  }
+
+  private static func isValidEmail(_ candidate: String) -> Bool {
+    guard !candidate.isEmpty else { return false }
+    let parts = candidate.split(separator: "@", omittingEmptySubsequences: false)
+    guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return false }
+    return parts[1].contains(".")
+  }
+
+  private static func processPath(forPID pid: Int32) -> String? {
+    var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+    guard len > 0 else { return nil }
+    return buf.withUnsafeBytes { raw in
+      let ptr = raw.bindMemory(to: CChar.self).baseAddress!
+      return String(cString: ptr)
+    }
+  }
+
+  private static func openLogPath(forPID pid: Int32) -> String? {
+    let infoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.stride)
+    for fd: Int32 in [1, 2] {
+      var info = vnode_fdinfowithpath()
+      let ret = proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, &info, infoSize)
+      guard ret == infoSize else { continue }
+      let path = withUnsafePointer(to: &info.pvip.vip_path) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
+          String(cString: $0)
+        }
+      }
+      if path.contains(cliLogPathMarker) {
+        return path
+      }
+    }
+    return nil
+  }
+
+  private static func processArgumentsContainHub(_ pid: Int32) -> Bool {
+    var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+    var size = 0
+    guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+      return false
+    }
+    var buf = [UInt8](repeating: 0, count: size)
+    guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+      return false
+    }
+    let argc = buf.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+    guard argc > 1 else { return false }
+
+    var idx = MemoryLayout<Int32>.size
+    // Skip executable path
+    while idx < size && buf[idx] != 0 { idx += 1 }
+    // Skip padding null bytes before argv[0]
+    while idx < size && buf[idx] == 0 { idx += 1 }
+
+    var argIndex: Int32 = 0
+    let maxCheckedArgs = min(argc, 16)
+    while idx < size && argIndex < maxCheckedArgs {
+      let start = idx
+      while idx < size && buf[idx] != 0 { idx += 1 }
+      if argIndex >= 1, start < idx,
+        let arg = String(bytes: buf[start..<idx], encoding: .utf8),
+        arg == "--hub" || arg.hasPrefix("--hub=")
+      {
+        return true
+      }
+      argIndex += 1
+      idx += 1
+    }
+    return false
+  }
+
+  private static func ttyName(forDevice tdev: UInt32) -> String {
+    guard tdev != 0, tdev != UInt32.max else { return "" }
+    var buf = [CChar](repeating: 0, count: 64)
+    guard devname_r(dev_t(bitPattern: tdev), mode_t(S_IFCHR), &buf, Int32(buf.count)) != nil else {
+      return ""
+    }
+    let name = buf.withUnsafeBytes { raw in
+      let ptr = raw.bindMemory(to: CChar.self).baseAddress!
+      return String(cString: ptr)
+    }
+    return (name == "??" || name == "-") ? "" : name
+  }
+
+  private static func resolveProcessEmail(
+    pid: Int32,
+    ppid: Int32,
+    startedAtSec: UInt64,
+    knownEmailsByPID: [Int32: String],
+    knownEmailsByPPID: [Int32: String]
+  ) -> String? {
+    if let known = (knownEmailsByPID[pid] ?? knownEmailsByPPID[ppid])?
+      .trimmingCharacters(in: .whitespacesAndNewlines),
+      !known.isEmpty
+    {
+      return known
+    }
+    let key = SessionCacheKey(pid: pid, startedAtSec: startedAtSec)
+    if let cached = emailCache.lookup(key), cached.definitive {
+      return cached.email
+    }
+    guard let logPath = openLogPath(forPID: pid) else { return nil }
+    let extracted = extractLoggedInEmail(fromLogPath: logPath)
+    if extracted.definitive {
+      emailCache.store(
+        SessionCacheValue(email: extracted.email, definitive: true), for: key)
+    }
+    return extracted.email
+  }
+
+  private static func scanWithLibproc(
+    targetEmail: String,
+    knownEmailsByPID: [Int32: String],
+    knownEmailsByPPID: [Int32: String],
+    selfPID: Int32 = ProcessInfo.processInfo.processIdentifier
+  ) -> SwitchPreflight? {
+    let estimatedCount = proc_listallpids(nil, 0)
+    guard estimatedCount > 0 else { return nil }
+    let capacity = Int(estimatedCount) + 128
+    var pids = [Int32](repeating: 0, count: capacity)
+    let actualCount = pids.withUnsafeMutableBytes { buf in
+      proc_listallpids(buf.baseAddress, Int32(buf.count))
+    }
+    guard actualCount > 0 else { return nil }
+
+    let target = targetEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    var seenPIDs = Set<Int32>()
+    var aliveAGYPIDs = Set<Int32>()
+    var desktopRunning = false
+    var sessions: [RunningCLISession] = []
+    var nameBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    let bsdInfoSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+
+    for i in 0..<min(Int(actualCount), pids.count) {
+      let pid = pids[i]
+      guard pid > 0, seenPIDs.insert(pid).inserted else { continue }
+      let nameLen = proc_name(pid, &nameBuf, UInt32(nameBuf.count))
+      guard nameLen > 0 else { continue }
+      let procName = nameBuf.withUnsafeBytes { raw in
+        let ptr = raw.bindMemory(to: CChar.self).baseAddress!
+        return String(cString: ptr)
+      }
+
+      if !desktopRunning,
+        procName == "Antigravity" || procName.hasPrefix("language_server")
+      {
+        if let path = processPath(forPID: pid), isAntigravityDesktopProcess(path) {
+          desktopRunning = true
+        }
+        continue
+      }
+
+      guard procName == "agy", pid != selfPID else { continue }
+      if let path = processPath(forPID: pid), path.contains(".app/Contents/") {
+        continue
+      }
+      if processArgumentsContainHub(pid) {
+        continue
+      }
+
+      var bsd = proc_bsdinfo()
+      guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdInfoSize) == bsdInfoSize else {
+        continue
+      }
+      aliveAGYPIDs.insert(pid)
+      let ppid = Int32(bsd.pbi_ppid)
+      let startedAtSec = bsd.pbi_start_tvsec
+      let startedAt =
+        startedAtSec > 0
+        ? Date(timeIntervalSince1970: TimeInterval(startedAtSec))
+        : nil
+
+      let email = resolveProcessEmail(
+        pid: pid,
+        ppid: ppid,
+        startedAtSec: startedAtSec,
+        knownEmailsByPID: knownEmailsByPID,
+        knownEmailsByPPID: knownEmailsByPPID
+      )
+      if let email, !target.isEmpty, email.lowercased() == target {
+        continue
+      }
+      let tty = ttyName(forDevice: bsd.e_tdev)
+      sessions.append(
+        RunningCLISession(
+          pid: pid, ppid: ppid, tty: tty, startedAt: startedAt, email: email))
+    }
+
+    emailCache.prune(keeping: aliveAGYPIDs)
+    sessions.sort { lhs, rhs in
+      switch (lhs.startedAt, rhs.startedAt) {
+      case let (l?, r?) where l != r: return l < r
+      case (_?, nil): return true
+      case (nil, _?): return false
+      default: return lhs.pid < rhs.pid
+      }
+    }
+    return SwitchPreflight(antigravityRunning: desktopRunning, runningCLISessions: sessions)
+  }
+
   static func preflightSwitch(targetEmail: String) async -> SwitchPreflight {
     await Task.detached(priority: .utility) {
+      let meta = loadAgyxRunMetadata()
+      if let nativeResult = scanWithLibproc(
+        targetEmail: targetEmail,
+        knownEmailsByPID: meta.byPID,
+        knownEmailsByPPID: meta.byPPID)
+      {
+        return nativeResult
+      }
       guard let output = runPS(["-axo", "pid=,ppid=,tty=,lstart=,args="]) else {
         return SwitchPreflight(antigravityRunning: false, runningCLISessions: [])
       }
-      let meta = loadAgyxRunMetadata()
       return inspectSwitchImpact(
         output, targetEmail: targetEmail,
         knownEmailsByPID: meta.byPID, knownEmailsByPPID: meta.byPPID)
@@ -541,8 +826,15 @@ enum CLISessionMonitor {
 
   static func detectConflicting(targetEmail: String) async -> [RunningCLISession] {
     await Task.detached(priority: .utility) {
-      guard let output = runPS(["-axo", "pid=,ppid=,tty=,lstart=,args="]) else { return [] }
       let meta = loadAgyxRunMetadata()
+      if let nativeResult = scanWithLibproc(
+        targetEmail: targetEmail,
+        knownEmailsByPID: meta.byPID,
+        knownEmailsByPPID: meta.byPPID)
+      {
+        return nativeResult.runningCLISessions
+      }
+      guard let output = runPS(["-axo", "pid=,ppid=,tty=,lstart=,args="]) else { return [] }
       return parse(
         output, targetEmail: targetEmail,
         knownEmailsByPID: meta.byPID, knownEmailsByPPID: meta.byPPID)
