@@ -351,7 +351,11 @@ import SwiftUI
           }
           let sessions = await detectRunningCLI(a.email)
           if active?.id == a.id {
-            self.cliWarningSessions = sessions
+            if lockActiveAccount && sessions.allSatisfy({ !$0.isConfirmedConflict }) {
+              self.cliWarningSessions = []
+            } else {
+              self.cliWarningSessions = sessions
+            }
           }
         }
       } catch {
@@ -376,7 +380,17 @@ import SwiftUI
   }
 
   func terminateAllCLISessions() {
-    let pids = cliWarningSessions.map(\.pid).filter { !terminatingPIDs.contains($0) }
+    terminateSessions(cliWarningSessions.map(\.pid))
+  }
+
+  func terminateConflictingCLISessions() {
+    let confirmed = cliWarningSessions.filter(\.isConfirmedConflict)
+    let targets = confirmed.isEmpty ? cliWarningSessions : confirmed
+    terminateSessions(targets.map(\.pid))
+  }
+
+  private func terminateSessions(_ rawPIDs: [Int32]) {
+    let pids = rawPIDs.filter { !terminatingPIDs.contains($0) }
     guard !pids.isEmpty else { return }
     terminatingPIDs.formUnion(pids)
     Task {

@@ -132,20 +132,38 @@ struct L10n: Sendable {
           : "检测到 Antigravity 桌面端正在运行：切号后会自动重载登录态，并中断当前所有执行中的会话与后台任务。"
       )
     }
-    let cliCount = impact.runningCLISessions.count
-    if cliCount > 0 {
+    let confirmedCount = impact.runningCLISessions.filter(\.isConfirmedConflict).count
+    let unknownCount = impact.runningCLISessions.count - confirmedCount
+    if confirmedCount > 0 {
       if en {
-        let noun = cliCount == 1 ? "session" : "sessions"
+        let noun = confirmedCount == 1 ? "session" : "sessions"
+        let extra = unknownCount > 0 ? " (plus \(unknownCount) unknown)" : ""
         parts.append(
           locked
-            ? "Also detected \(cliCount) running agy CLI \(noun) (account lock is on; you can still close idle sessions after switching)."
-            : "Also detected \(cliCount) running agy CLI \(noun), which may overwrite Keychain when auto-refreshing tokens (~55m)."
+            ? "Also detected \(confirmedCount) other-account agy CLI \(noun)\(extra) (account lock is on; you can still close idle sessions after switching)."
+            : "Also detected \(confirmedCount) other-account agy CLI \(noun)\(extra), which may overwrite Keychain when auto-refreshing tokens (~55m)."
+        )
+      } else {
+        let extra = unknownCount > 0 ? "（另有 \(unknownCount) 个未知）" : ""
+        parts.append(
+          locked
+            ? "同时检测到 \(confirmedCount) 个旧账号 agy 终端会话\(extra)（已开启账号锁定，切号后也可按需关闭闲置会话）。"
+            : "同时检测到 \(confirmedCount) 个旧账号 agy 终端会话\(extra)，约 55 分钟后自动刷新 token 时可能覆写当前账号。"
+        )
+      }
+    } else if unknownCount > 0 {
+      if en {
+        let noun = unknownCount == 1 ? "session" : "sessions"
+        parts.append(
+          locked
+            ? "Also detected \(unknownCount) running agy CLI \(noun) (account lock is on; you can still close idle sessions after switching)."
+            : "Also detected \(unknownCount) running agy CLI \(noun), which may overwrite Keychain when auto-refreshing tokens (~55m)."
         )
       } else {
         parts.append(
           locked
-            ? "同时检测到 \(cliCount) 个运行中的 agy 终端会话（已开启账号锁定，切号后也可按需关闭闲置会话）。"
-            : "同时检测到 \(cliCount) 个运行中的 agy 终端会话，约 55 分钟后自动刷新 token 时可能覆写当前账号。"
+            ? "同时检测到 \(unknownCount) 个运行中的 agy 终端会话（已开启账号锁定，切号后也可按需关闭闲置会话）。"
+            : "同时检测到 \(unknownCount) 个运行中的 agy 终端会话，约 55 分钟后自动刷新 token 时可能覆写当前账号。"
         )
       }
     }
@@ -161,6 +179,19 @@ struct L10n: Sendable {
     en
       ? "\(count) running agy CLI \(count == 1 ? "session" : "sessions") detected"
       : "检测到 \(count) 个运行中的 agy 终端会话"
+  }
+  func cliWarningTitle(confirmed: Int, unknown: Int) -> String {
+    if confirmed > 0 && unknown > 0 {
+      return en
+        ? "\(confirmed) other-account agy \(confirmed == 1 ? "session" : "sessions") (+\(unknown) unknown)"
+        : "检测到 \(confirmed) 个旧账号 agy 会话（另有 \(unknown) 个未知）"
+    }
+    if confirmed > 0 {
+      return en
+        ? "\(confirmed) other-account agy \(confirmed == 1 ? "session" : "sessions") detected"
+        : "检测到 \(confirmed) 个旧账号 agy 会话"
+    }
+    return cliWarningTitle(unknown)
   }
   var cliWarningSubtitle: String {
     en
@@ -184,7 +215,9 @@ struct L10n: Sendable {
   var cliWarningDetails: String { en ? "Details" : "详情" }
   var cliWarningHide: String { en ? "Hide" : "收起" }
   var cliWarningCloseAll: String { en ? "Close All" : "全部关闭" }
+  var cliWarningCloseConflicting: String { en ? "Close Old" : "关闭旧账号" }
   var cliWarningClosing: String { en ? "Closing…" : "关闭中…" }
+  var cliUnknownAccount: String { en ? "Unknown" : "未知账号" }
   var tipCloseProcess: String { en ? "Close this agy process" : "关闭此 agy 进程" }
   var tipDismissWarning: String { en ? "Dismiss warning" : "忽略提醒" }
   func cliStarted(_ text: String) -> String { en ? "Started \(text)" : "启动于 \(text)" }
