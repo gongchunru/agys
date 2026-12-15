@@ -1,76 +1,105 @@
 # agys
 
-轻量级原生 macOS 15+ 菜单栏应用，用于查看多账号 Gemini 剩余额度、按需展开全部模型分项额度并一键切换账号。
+English | [简体中文](README.zh-CN.md)
 
-`agys` 仅提供独立实现的 SwiftUI / AppKit 菜单栏前端界面，不包含任何第三方登录或接口源码，运行时通过调用你本机已安装的 `agyx` CLI 完成账号列表、额度查询与切换操作。
+A lightweight native macOS 15+ menu bar app for monitoring multi-account Gemini remaining quota, expanding full per-model breakdowns on demand, and switching accounts in one click.
 
-## 特性
+`agys` is an independent SwiftUI / AppKit menu bar frontend. It bundles no third-party login or API source code, and delegates account listing, usage queries, and account switching to your locally installed `agyx` CLI.
 
-- **清晰稳固的菜单栏状态**：以原生 `@2x` 模板图渲染状态栏图标与当前账号的 Gemini 最低剩余额度（`<20%` 低额度与异常状态自动切换图标），始终清晰不丢图。
-- **多账号一目了然**：默认展示本地昵称 / 别名 / 邮箱前缀，并以醒目的胶囊标签区分 **Ultra**、**Pro** 与 **Starter / Free** 档位。
-- **数字与圆环双视图**：`7d` 与 `5h` 限额严格右对齐；点击顶栏进度环图标可在**数字**与**内嵌百分比圆环**之间一键切换；鼠标悬停在圆环或数字上即可实时查看剩余比例与重置倒计时。
-- **单账号独立展开详情**：简洁模式下点击任意账号或右侧箭头即可单独展开，查看 `Gemini`、`Claude/GPT` 等所有模型分组的 `7d` / `5h` 额度、进度条（或圆环）与重置倒计时；右上角按钮支持全局展开 / 收起。
-- **一键隐私打码**：点击顶栏小眼睛图标原地打码账号名与邮箱，便于截屏或录屏分享。
-- **本地缓存与防风控错峰刷新**：自动持久化缓存账号列表与最近一次额度快照（`~/Library/Application Support/agys/cache.json`），冷启动秒显、网络失败自动保留上次结果不留空；多账号批量刷新采用串行错峰队列（活跃账号优先，其余账号间隔 1.2–2.0 秒依次拉取），避免并发轰炸触发限流。
-- **切号旧终端防串号提醒与账号锁定**：切换账号成功后自动检测后台存活的旧 `agy` CLI 终端进程（排除 `Gemini.app --hub` 与已确认为同一目标账号的会话），通过可关闭的橙色横幅提示可能回写覆写 Keychain 的风险，支持展开查看 PID / 终端 / 启动时间及按需逐个或一键关闭；同时在 `•••` 菜单提供可选的**「锁定当前账号（防旧终端覆写）」**开关，开启后每 10 秒纯本地校验 Keychain（不请求官方额度接口），被旧终端覆写时自动恢复锁定账号，并兼容终端主动 `agyx use` 切号。
-- **中英文多语言适配**：默认跟随 macOS 系统语言（简体中文 / English），也可在右上角 `•••` 菜单中实时热切换。
-- **顶边锚定原生浮动面板**：基于 `NSStatusItem` + 顶边锚定 `NSPanel` 实现，展开或收起时面板顶边紧贴菜单栏不漂移。
+## Preview
 
-## 界面预览
-
-| 圆环模式（深色） | 单账号展开详情（深色） |
+| Rings (Dark) | Per-Account Breakdown (Dark) |
 | --- | --- |
-| ![圆环模式](docs/rings-compact-dark.png) | ![单账号展开](docs/expanded-dark.png) |
+| ![Rings Dark](docs/rings-compact-dark.png) | ![Expanded Dark](docs/expanded-dark.png) |
 
-| 隐私打码模式（深色） | 紧凑数字模式（浅色） |
+| Privacy Mask (Dark) | Compact Numbers (Light) |
 | --- | --- |
-| ![隐私打码](docs/privacy-dark.png) | ![紧凑模式](docs/compact-light.png) |
+| ![Privacy Dark](docs/privacy-dark.png) | ![Compact Light](docs/compact-light.png) |
 
-## 环境要求
+## Features
 
-- macOS 15.0+（Apple Silicon 或 Intel）
-- Xcode 16+ / Swift 6.0+（仅源码编译时需要）
-- 本机已安装可用的 `agyx` CLI（支持 `ls`、`usage <account> --json`、`use`、`add`、`import`、`rm` 子命令）
+### Menu Bar & Native Panel
+- **Crisp status indicator**: Renders a `@2x` template menu bar icon alongside the active account's minimum Gemini remaining quota, automatically switching icons when remaining quota drops below 20% or a refresh fails.
+- **Top-anchored floating panel**: Built with `NSStatusItem` and a top-anchored `NSPanel` that stays pinned under the menu bar as rows expand or collapse and toggles cleanly on click.
 
-`agys` 会按以下顺序自动探测 CLI 路径：
+### Quota Views & Privacy
+- **Multi-account overview**: Displays local nicknames, aliases, or email prefixes with **Ultra**, **Pro**, and **Starter** tier badges.
+- **Numbers & progress rings**: Right-aligned `7d` and `5h` quotas with one-click switching between numeric and embedded-percentage ring views. Hover any ring or number to view exact remaining percentages and reset countdowns.
+- **On-demand model details**: Click any account row or its chevron to expand `Gemini`, `Claude/GPT`, and other model groups individually, or use the top bar toggle to expand/collapse all rows.
+- **One-click privacy mask**: Mask account names and email addresses in place for screenshots or screen recordings.
 
-1. 环境变量 `AGYS_CLI`（如设置）
+### Caching & Rate-Limit-Friendly Refresh
+- **Persistent disk cache**: Saves account lists and the latest quota snapshot to `~/Library/Application Support/agys/cache.json` for instant cold starts and offline fallback.
+- **Staggered serial refresh**: Batch refreshes run serially (active account first, then remaining accounts with 1.2–2.0s jitter), showing live queue progress and preventing duplicate refresh clicks.
+- **Automatic failure retry on open**: Opening the menu bar panel automatically re-queues accounts whose previous refresh failed, while background polling keeps exponential backoff.
+
+### Multi-Account Safety & Localization
+- **Running CLI warning on switch**: Detects active `agy` CLI terminal sessions after switching accounts (excluding `Gemini.app --hub` and sessions already using the target account) and offers an expandable banner to inspect or close them individually or all at once.
+- **Optional active account lock**: Enable **Lock Active Account (Anti-Overwrite)** in the `•••` menu to run a local-only 10-second Keychain guard (no remote quota requests) that restores the locked account if an older `agy` CLI overwrites Keychain during token refresh, while still following explicit `agyx use` switches.
+- **Bilingual UI**: Supports English and Simplified Chinese, following the macOS system language by default with live switching in the `•••` menu.
+
+## Requirements
+
+- macOS 15.0 or later (Apple Silicon & Intel Universal)
+- Locally installed `agyx` CLI supporting `ls`, `usage <account> --json`, `use`, `add`, `import`, and `rm`
+- Xcode 16+ / Swift 6.0+ (only required when building from source)
+
+`agys` automatically locates `agyx` in the following order:
+
+1. `AGYS_CLI` environment variable (if set)
 2. `~/.local/bin/agyx`
 3. `/opt/homebrew/bin/agyx`
 4. `/usr/local/bin/agyx`
 5. `/Applications/Agyx.app/Contents/MacOS/agyx`
-6. `$PATH` 中的 `agyx`
+6. `agyx` in `$PATH`
 
-## 构建与安装
+## Installation
+
+### Option 1: Download from GitHub Releases (Recommended)
+
+1. Download the latest `.dmg` or `.zip` package from [GitHub Releases](https://github.com/gongchunru/agys/releases/latest).
+2. Open the `.dmg` and drag `agys.app` to `Applications` (or unzip `agys.app` into `~/Applications` / `/Applications`).
+3. Launch `agys.app`.
+
+> **Note on Gatekeeper**: Release builds are ad-hoc signed without Apple notarization. If macOS blocks the first launch, clear the quarantine attribute and open it again:
+>
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/agys.app
+> ```
+>
+> *(Adjust the path to `~/Applications/agys.app` if installed in your user Applications folder.)*
+
+### Option 2: Build from Source
 
 ```bash
 git clone https://github.com/gongchunru/agys.git
 cd agys
 
-# 运行单元测试
+# Run unit tests
 swift test
 
-# 编译 Release 版本并本地临时签名
+# Build release bundle with local ad-hoc signature
 ./build.sh
 
-# 安装到用户应用目录并启动
+# Install and launch
 ditto .build/agys.app ~/Applications/agys.app
 open ~/Applications/agys.app
 ```
 
-## 常用操作
+## Quick Guide
 
-- **顶栏图标（从左到右）**：
-  - 眼睛：一键打码 / 显示账号名与邮箱
-  - 进度环：切换数字 / 圆环展示
-  - 布局按钮：全局全部展开 / 切换为简洁列表
-  - 刷新按钮：刷新全部账号额度
-  - `•••` 菜单：添加账号、导入当前账号、移除备用账号、显示选项、自动刷新周期、退出
-- **账号行交互**：
-  - 点击左侧圆形编号：编辑该账号的本地昵称（留空恢复默认）
-  - 点击账号卡片或最右侧箭头：单独展开 / 收起该账号的各项详细额度
-  - 点击行内刷新按钮：仅刷新当前这一账号
+- **Top bar icons (left to right)**:
+  - **Eye**: Toggle privacy masking for account names and emails
+  - **Ring**: Switch between numeric and progress ring views
+  - **Layout**: Expand all accounts or switch back to compact list
+  - **Refresh**: Refresh quota for all accounts via staggered queue
+  - **`•••` Menu**: Add account, import current account, remove spare account, display options, active account lock, auto-refresh interval, language, quit
+- **Account rows**:
+  - **Number badge**: Click to set a local nickname (leave empty to restore default)
+  - **Row body or chevron**: Expand or collapse per-model breakdown for that account
+  - **Row refresh icon**: Refresh that account only
+  - **Switch button**: Switch active account via `agyx use`
 
-## 许可证
+## License
 
-本项目代码采用 [MIT License](LICENSE) 开源。`agys` 仅作为本地 CLI 的独立前端封装，不包含也不再分发任何上游 CLI 程序或源码。
+Released under the [MIT License](LICENSE). `agys` is an independent frontend wrapper around your local CLI and does not include or redistribute any upstream CLI binary or source code.
