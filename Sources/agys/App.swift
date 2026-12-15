@@ -506,7 +506,11 @@ struct Panel: View {
     let visibleAccounts = model.visibleAccounts(membersOnly: membersOnly)
     VStack(spacing: 12) {
       HStack(spacing: 10) {
-        Image(systemName: "sparkles").font(.title2).foregroundStyle(.blue)
+        if let logo = NSImage(named: "AppIcon") {
+          Image(nsImage: logo).resizable().scaledToFit().frame(width: 34, height: 34)
+        } else {
+          Image(systemName: "sparkles").font(.title2).foregroundStyle(.blue)
+        }
         VStack(alignment: .leading) {
           Text("agys").font(.title3.bold())
           Text(
