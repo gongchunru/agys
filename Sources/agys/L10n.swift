@@ -119,6 +119,44 @@ struct L10n: Sendable {
       : "仅移除本地登录记录，不会注销 Google 账号。"
   }
 
+  func switchConfirmTitle(number: Int, label: String) -> String {
+    en ? "Switch to #\(number) (\(label))?" : "切换到 #\(number)（\(label)）？"
+  }
+  var confirmSwitchAction: String { en ? "Switch Account" : "确认切换" }
+  func switchConfirmMessage(_ impact: SwitchPreflight, locked: Bool) -> String {
+    var parts: [String] = []
+    if impact.antigravityRunning {
+      parts.append(
+        en
+          ? "Antigravity desktop is running: switching accounts will reload auth and cancel all active sessions and background tasks."
+          : "检测到 Antigravity 桌面端正在运行：切号后会自动重载登录态，并中断当前所有执行中的会话与后台任务。"
+      )
+    }
+    let cliCount = impact.runningCLISessions.count
+    if cliCount > 0 {
+      if en {
+        let noun = cliCount == 1 ? "session" : "sessions"
+        parts.append(
+          locked
+            ? "Also detected \(cliCount) running agy CLI \(noun) (account lock is on; you can still close idle sessions after switching)."
+            : "Also detected \(cliCount) running agy CLI \(noun), which may overwrite Keychain when auto-refreshing tokens (~55m)."
+        )
+      } else {
+        parts.append(
+          locked
+            ? "同时检测到 \(cliCount) 个运行中的 agy 终端会话（已开启账号锁定，切号后也可按需关闭闲置会话）。"
+            : "同时检测到 \(cliCount) 个运行中的 agy 终端会话，约 55 分钟后自动刷新 token 时可能覆写当前账号。"
+        )
+      }
+    }
+    if parts.isEmpty {
+      return en
+        ? "Switch the local active account now? Click Cancel to keep the current account."
+        : "将立即切换本地全局登录账号。如不确认请点「取消」，保持当前账号不变。"
+    }
+    return parts.joined(separator: "\n\n")
+  }
+
   func cliWarningTitle(_ count: Int) -> String {
     en
       ? "\(count) running agy CLI \(count == 1 ? "session" : "sessions") detected"

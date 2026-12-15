@@ -1,12 +1,20 @@
 import SwiftUI
 
 @MainActor @Observable final class Model {
+  struct PendingSwitch: Equatable, Sendable {
+    let account: Account
+    let impact: SwitchPreflight
+  }
+
   var run: @MainActor ([String]) async throws -> Data = { try await Backend.run($0) }
   var refreshDelay: @Sendable () async -> Void = {
     try? await Task.sleep(for: .milliseconds(Int.random(in: 1200...2000)))
   }
   var detectRunningCLI: @Sendable (String) async -> [RunningCLISession] = { target in
     await CLISessionMonitor.detectConflicting(targetEmail: target)
+  }
+  var preflightSwitch: @Sendable (String) async -> SwitchPreflight = { target in
+    await CLISessionMonitor.preflightSwitch(targetEmail: target)
   }
   var terminateCLI: @Sendable ([Int32]) async -> Set<Int32> = { pids in
     await CLISessionMonitor.terminate(pids)
@@ -33,6 +41,8 @@ import SwiftUI
   var batchDone = 0
   var isBatchRefreshing = false
   var switching: String?
+  var pendingSwitch: PendingSwitch?
+  var preparingSwitch = false
   var listing = false
   var login: Task<Void, Never>?
   var error: ModelError?
@@ -298,6 +308,28 @@ import SwiftUI
     }
   }
 
+  func requestSelect(_ a: Account) {
+    guard !listing, switching == nil, !preparingSwitch, pendingSwitch == nil, !busy.contains(a.id)
+    else { return }
+    preparingSwitch = true
+    Task {
+      let impact = await preflightSwitch(a.email)
+      preparingSwitch = false
+      guard !listing, switching == nil, pendingSwitch == nil, !busy.contains(a.id) else { return }
+      pendingSwitch = PendingSwitch(account: a, impact: impact)
+    }
+  }
+
+  func confirmPendingSwitch() {
+    guard let pending = pendingSwitch else { return }
+    pendingSwitch = nil
+    select(pending.account)
+  }
+
+  func cancelPendingSwitch() {
+    pendingSwitch = nil
+  }
+
   func select(_ a: Account) {
     guard !listing, switching == nil, !busy.contains(a.id) else { return }
     switching = a.id
@@ -361,6 +393,8 @@ import SwiftUI
       !guardingPin,
       !listing,
       switching == nil,
+      pendingSwitch == nil,
+      !preparingSwitch,
       login == nil,
       now >= nextPinAttemptAt
     else { return }

@@ -683,6 +683,30 @@ struct Panel: View {
           }
         }
       }
+      .alert(
+        model.pendingSwitch.map { pending in
+          let raw = displayName(for: pending.account)
+          let shown = privacy ? Mask.name(raw) : raw
+          return t.switchConfirmTitle(
+            number: pending.account.number,
+            label: name ? shown : t.accountNumber(pending.account.number))
+        } ?? "",
+        isPresented: Binding(
+          get: { model.pendingSwitch != nil },
+          set: { if !$0 { model.cancelPendingSwitch() } }
+        )
+      ) {
+        Button(t.cancel, role: .cancel) {
+          model.cancelPendingSwitch()
+        }
+        Button(t.confirmSwitchAction, role: .destructive) {
+          model.confirmPendingSwitch()
+        }
+      } message: {
+        if let pending = model.pendingSwitch {
+          Text(t.switchConfirmMessage(pending.impact, locked: model.lockActiveAccount))
+        }
+      }
   }
   var rows: some View {
     let t = l10n
@@ -692,7 +716,8 @@ struct Panel: View {
           model: model, account: a, expanded: isExpanded(a), name: name, mail: mail,
           privacy: privacy, rings: rings, l10n: t, nicknameKey: key(a),
           onHoverHint: { hint in hoveredHint = hint },
-          toggleExpand: { toggleExpand(a) }
+          toggleExpand: { toggleExpand(a) },
+          onSwitch: { model.requestSelect(a) }
         ) { value in
           nickname = value
           editing = a
@@ -715,6 +740,7 @@ struct Row: View {
   let nicknameKey: String
   let onHoverHint: (String?) -> Void
   let toggleExpand: () -> Void
+  let onSwitch: () -> Void
   let edit: (String) -> Void
   var localName: AppStorage<String> { AppStorage(wrappedValue: "", nicknameKey) }
   var body: some View {
@@ -813,9 +839,11 @@ struct Row: View {
             .help(locked ? l10n.tipAccountLocked : "")
           } else {
             Button(model.switching == a.id ? l10n.switchingAction : l10n.switchAction) {
-              model.select(a)
+              onSwitch()
             }.controlSize(.small)
-              .disabled(model.switching != nil || model.listing || model.busy.contains(a.id))
+              .disabled(
+                model.switching != nil || model.preparingSwitch || model.pendingSwitch != nil
+                  || model.listing || model.busy.contains(a.id))
           }
         }.frame(width: 60, alignment: .center)
         Button(action: toggleExpand) {

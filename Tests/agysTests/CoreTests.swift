@@ -1085,4 +1085,76 @@ extension CoreTests {
     try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
     print(out)
   }
+
+  func testInspectSwitchImpactDetectsAntigravityDesktopAndCLI() {
+    let ps = """
+      40911     1 ??       Tue Dec 15 08:46:45 2026 /Applications/Antigravity.app/Contents/MacOS/Antigravity --remote-debugging-port=0
+      40945 40911 ??       Tue Dec 15 08:46:46 2026 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone
+      27257     1 ??       Tue Dec 15 12:07:58 2026 /Users/demo/Applications/agys.app/Contents/MacOS/agys
+      29406 27244 ttys023  Thu Dec 10 19:10:37 2026 agy --conversation=abc-123
+      """
+    let impact = CLISessionMonitor.inspectSwitchImpact(ps, targetEmail: "b@example.org")
+    XCTAssertTrue(impact.antigravityRunning)
+    XCTAssertEqual(impact.runningCLISessions.map(\.pid), [29406])
+
+    let cleanPS = "27257 1 ?? Tue Dec 15 12:07:58 2026 /Users/demo/Applications/agys.app/Contents/MacOS/agys\n"
+    let clean = CLISessionMonitor.inspectSwitchImpact(cleanPS, targetEmail: "b@example.org")
+    XCTAssertFalse(clean.antigravityRunning)
+    XCTAssertTrue(clean.runningCLISessions.isEmpty)
+
+    let zh = L10n(en: false)
+    let en = L10n(en: true)
+    XCTAssertTrue(zh.switchConfirmMessage(impact, locked: false).contains("Antigravity"))
+    XCTAssertTrue(zh.switchConfirmMessage(impact, locked: false).contains("中断"))
+    XCTAssertTrue(zh.switchConfirmMessage(impact, locked: false).contains("1 个运行中的 agy"))
+    XCTAssertTrue(en.switchConfirmMessage(impact, locked: true).contains("cancel all active sessions"))
+    XCTAssertTrue(en.switchConfirmMessage(clean, locked: false).contains("Cancel"))
+  }
+
+  @MainActor func testRequestSelectConfirmAndCancelFlow() async throws {
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    let listA = "* 1  a@example.org\n  2  b@example.org"
+    let listB = "  1  a@example.org\n* 2  b@example.org"
+    m.accounts = Account.parse(Data(listA.utf8))
+    for a in m.accounts { m.schedule[a.id] = Schedule(attempted: Date()) }
+
+    var calls: [[String]] = []
+    m.run = { args in
+      calls.append(args)
+      return Data(listB.utf8)
+    }
+    m.detectRunningCLI = { _ in [] }
+    m.preflightSwitch = { _ in
+      SwitchPreflight(antigravityRunning: true, runningCLISessions: [])
+    }
+
+    // 1. 发起切换请求后只进入待确认状态，未确认前绝不执行 use
+    m.requestSelect(m.accounts[1])
+    for _ in 0..<100 where m.preparingSwitch || m.pendingSwitch == nil {
+      try await Task.sleep(for: .milliseconds(3))
+    }
+    XCTAssertEqual(m.pendingSwitch?.account.email, "b@example.org")
+    XCTAssertEqual(m.pendingSwitch?.impact.antigravityRunning, true)
+    XCTAssertTrue(calls.isEmpty, "must not run agyx use before confirmation")
+
+    // 2. 取消后保持原账号，不执行任何切换
+    m.cancelPendingSwitch()
+    XCTAssertNil(m.pendingSwitch)
+    XCTAssertTrue(calls.isEmpty)
+    XCTAssertEqual(m.active?.email, "a@example.org")
+
+    // 3. 再次请求并确认后才真正执行切换
+    m.requestSelect(m.accounts[1])
+    for _ in 0..<100 where m.preparingSwitch || m.pendingSwitch == nil {
+      try await Task.sleep(for: .milliseconds(3))
+    }
+    m.confirmPendingSwitch()
+    for _ in 0..<100 where m.switching != nil || m.listing || m.active?.email != "b@example.org" {
+      try await Task.sleep(for: .milliseconds(3))
+    }
+    XCTAssertNil(m.pendingSwitch)
+    XCTAssertEqual(calls, [["use", "b@example.org"], ["ls"]])
+    XCTAssertEqual(m.active?.email, "b@example.org")
+  }
 }

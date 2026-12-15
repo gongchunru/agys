@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-struct Account: Codable, Identifiable, Sendable {
+struct Account: Codable, Equatable, Identifiable, Sendable {
   let number: Int
   let email: String
   let alias: String
@@ -309,6 +309,7 @@ enum Backend {
         let home = NSHomeDirectory()
         let extra = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         env["PATH"] = env["PATH"].map { "\($0):\(extra)" } ?? extra
+        env["AGYS_SKIP_CONFIRM"] = "1"
         p.environment = env
         let out = Pipe()
         let err = Pipe()
@@ -376,6 +377,11 @@ struct RunningCLISession: Identifiable, Equatable, Sendable {
       .dateTime.month(.twoDigits).day(.twoDigits)
         .hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
   }
+}
+
+struct SwitchPreflight: Equatable, Sendable {
+  let antigravityRunning: Bool
+  let runningCLISessions: [RunningCLISession]
 }
 
 enum CLISessionMonitor {
@@ -492,6 +498,45 @@ enum CLISessionMonitor {
     } catch {
       return nil
     }
+  }
+
+  /// 判断命令行是否属于 Antigravity 桌面端主进程或 language_server
+  static func isAntigravityDesktopProcess(_ args: String) -> Bool {
+    args.contains("Antigravity.app/Contents/MacOS/Antigravity")
+      || args.contains("Antigravity.app/Contents/Resources/bin/language_server")
+  }
+
+  /// 一次解析 ps 输出，同时判断 Antigravity 桌面端运行状态与可能冲突的 agy CLI 进程
+  static func inspectSwitchImpact(
+    _ psOutput: String,
+    targetEmail: String,
+    knownEmailsByPID: [Int32: String] = [:],
+    knownEmailsByPPID: [Int32: String] = [:],
+    selfPID: Int32 = ProcessInfo.processInfo.processIdentifier
+  ) -> SwitchPreflight {
+    let desktopRunning = psOutput.split(whereSeparator: \.isNewline).contains {
+      isAntigravityDesktopProcess(String($0))
+    }
+    let sessions = parse(
+      psOutput,
+      targetEmail: targetEmail,
+      knownEmailsByPID: knownEmailsByPID,
+      knownEmailsByPPID: knownEmailsByPPID,
+      selfPID: selfPID
+    )
+    return SwitchPreflight(antigravityRunning: desktopRunning, runningCLISessions: sessions)
+  }
+
+  static func preflightSwitch(targetEmail: String) async -> SwitchPreflight {
+    await Task.detached(priority: .utility) {
+      guard let output = runPS(["-axo", "pid=,ppid=,tty=,lstart=,args="]) else {
+        return SwitchPreflight(antigravityRunning: false, runningCLISessions: [])
+      }
+      let meta = loadAgyxRunMetadata()
+      return inspectSwitchImpact(
+        output, targetEmail: targetEmail,
+        knownEmailsByPID: meta.byPID, knownEmailsByPPID: meta.byPPID)
+    }.value
   }
 
   static func detectConflicting(targetEmail: String) async -> [RunningCLISession] {
