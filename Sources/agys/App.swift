@@ -50,6 +50,49 @@ final class FloatingPanel: NSPanel {
   override func cancelOperation(_ sender: Any?) { onEscape?() }
 }
 
+/// 防止点击状态栏图标关闭弹窗时，windowDidResignKey / 外部点击监听先关闭面板，
+/// 紧接着同一次点击触发按钮 action 导致弹窗消失后又瞬间重弹。
+struct PanelToggleGuard {
+  private var lastDismissedUptime: TimeInterval?
+  private var lastDismissedEventNumber: Int?
+  private var dismissedNearStatusButton = false
+  let suppressWindow: TimeInterval
+
+  init(suppressWindow: TimeInterval = 0.3) {
+    self.suppressWindow = suppressWindow
+  }
+
+  mutating func recordAutoDismiss(
+    uptime: TimeInterval,
+    eventNumber: Int?,
+    nearStatusButton: Bool
+  ) {
+    lastDismissedUptime = uptime
+    lastDismissedEventNumber = eventNumber
+    dismissedNearStatusButton = nearStatusButton
+  }
+
+  mutating func clear() {
+    lastDismissedUptime = nil
+    lastDismissedEventNumber = nil
+    dismissedNearStatusButton = false
+  }
+
+  mutating func shouldSuppressReopen(
+    uptime: TimeInterval,
+    eventNumber: Int?
+  ) -> Bool {
+    defer { clear() }
+    guard let dismissedAt = lastDismissedUptime else { return false }
+    let elapsed = uptime - dismissedAt
+    guard elapsed >= 0, elapsed <= suppressWindow else { return false }
+    if let prev = lastDismissedEventNumber, let curr = eventNumber, prev != 0, curr != 0 {
+      return prev == curr
+    }
+    return dismissedNearStatusButton
+  }
+}
+
 @MainActor final class StatusBarController: NSObject, NSWindowDelegate {
   let model: Model
   private var statusItem: NSStatusItem?
@@ -60,6 +103,7 @@ final class FloatingPanel: NSPanel {
   private var anchorMidX: CGFloat = 0
   private var anchorScreen: NSScreen?
   private var lastMeasuredSize: CGSize?
+  private var toggleGuard = PanelToggleGuard()
 
   init(model: Model) {
     self.model = model
@@ -172,7 +216,13 @@ final class FloatingPanel: NSPanel {
 
   @objc private func togglePanel() {
     if panel?.isVisible == true {
+      toggleGuard.clear()
       closePanel()
+    } else if toggleGuard.shouldSuppressReopen(
+      uptime: ProcessInfo.processInfo.systemUptime,
+      eventNumber: Self.mouseDownEventNumber(NSApp.currentEvent)
+    ) {
+      return
     } else {
       openPanel()
     }
@@ -180,6 +230,7 @@ final class FloatingPanel: NSPanel {
 
   private func openPanel() {
     guard let panel, let button = statusItem?.button, let btnWindow = button.window else { return }
+    toggleGuard.clear()
     let btnFrame = btnWindow.convertToScreen(button.convert(button.bounds, to: nil))
     let screen = btnWindow.screen ?? NSScreen.main ?? NSScreen.screens.first
     let vis = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -199,7 +250,7 @@ final class FloatingPanel: NSPanel {
     panel.invalidateShadow()
     button.highlight(true)
     installGlobalMonitor()
-    Task { await model.sync() }
+    Task { await model.sync(retryFailed: true) }
   }
 
   private func closePanel() {
@@ -208,9 +259,31 @@ final class FloatingPanel: NSPanel {
     statusItem?.button?.highlight(false)
   }
 
-  private func closeIfAllowed() {
+  private func isMouseInStatusButton() -> Bool {
+    guard let button = statusItem?.button, let btnWindow = button.window else { return false }
+    let rect = btnWindow.convertToScreen(button.convert(button.bounds, to: nil))
+    guard rect.width > 0, rect.height > 0 else { return false }
+    return rect.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation)
+  }
+
+  private static func mouseDownEventNumber(_ event: NSEvent?) -> Int? {
+    guard let event else { return nil }
+    switch event.type {
+    case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+      return event.eventNumber != 0 ? event.eventNumber : nil
+    default:
+      return nil
+    }
+  }
+
+  private func closeIfAllowed(event: NSEvent? = NSApp.currentEvent) {
     guard let panel, panel.isVisible else { return }
     guard panel.attachedSheet == nil, NSApp.modalWindow == nil else { return }
+    toggleGuard.recordAutoDismiss(
+      uptime: ProcessInfo.processInfo.systemUptime,
+      eventNumber: Self.mouseDownEventNumber(event),
+      nearStatusButton: isMouseInStatusButton()
+    )
     closePanel()
   }
 
@@ -268,9 +341,9 @@ final class FloatingPanel: NSPanel {
   private func installGlobalMonitor() {
     removeGlobalMonitor()
     globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
-      [weak self] _ in
+      [weak self] event in
       Task { @MainActor [weak self] in
-        self?.closeIfAllowed()
+        self?.closeIfAllowed(event: event)
       }
     }
   }

@@ -733,4 +733,81 @@ extension CoreTests {
     try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
     print(out)
   }
+
+  @MainActor func testSyncRetryFailedRefreshesOnlyFailedAccountsOnPanelOpen() async throws {
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    let lsData = Data("* 1  a@example.org\n  2  b@example.org\n  3  c@example.org".utf8)
+    m.accounts = Account.parse(lsData)
+    let now = Date()
+    // 均在刷新间隔内：a 正常，b/c 上次刷新失败（且退避远未到期）
+    m.schedule["a@example.org"] = Schedule(attempted: now, failures: 0)
+    m.schedule["b@example.org"] = Schedule(attempted: now, failures: 2)
+    m.schedule["c@example.org"] = Schedule(attempted: now, failures: 1)
+
+    var usageCalls: [String] = []
+    let base = String(decoding: fixture, as: UTF8.self)
+    m.refreshDelay = {}
+    m.run = { args in
+      if args == ["ls"] { return lsData }
+      let email = args[1]
+      usageCalls.append(email)
+      return Data(base.replacingOccurrences(of: "a@example.org", with: email).utf8)
+    }
+
+    // 后台定时 sync（retryFailed: false）应遵守指数退避，不触发刷新
+    await m.sync()
+    for _ in 0..<50 where m.isBatchRefreshing || !m.busy.isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(usageCalls, [], "background sync must keep backoff for failed accounts")
+
+    // 用户点击菜单栏打开面板（retryFailed: true）：即便处于仅手动模式，也应重试失败账号
+    m.minutes = 0
+    await m.sync(retryFailed: true)
+    for _ in 0..<100 where m.isBatchRefreshing || !m.busy.isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(
+      usageCalls, ["b@example.org", "c@example.org"],
+      "opening menu panel should retry only failed accounts")
+    XCTAssertEqual(m.schedule["b@example.org"]?.failures, 0)
+    XCTAssertEqual(m.schedule["c@example.org"]?.failures, 0)
+
+    // 恢复成功后再次打开面板，不应无故重复刷新
+    usageCalls.removeAll()
+    await m.sync(retryFailed: true)
+    for _ in 0..<50 where m.isBatchRefreshing || !m.busy.isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(usageCalls, [], "recovered accounts must not be refetched on next panel open")
+  }
+
+  func testPanelToggleGuardPreventsImmediateReopenAndAllowsFreshClicks() {
+    var guardState = PanelToggleGuard(suppressWindow: 0.3)
+
+    // 1. 同一次点击先触发 windowDidResignKey 关闭面板，微秒后触发 togglePanel：必须抑制重弹
+    guardState.recordAutoDismiss(uptime: 100.000, eventNumber: 42, nearStatusButton: true)
+    XCTAssertTrue(guardState.shouldSuppressReopen(uptime: 100.002, eventNumber: 42))
+    // 消费后，紧接着再次点击状态栏按钮应立即打开
+    XCTAssertFalse(guardState.shouldSuppressReopen(uptime: 100.060, eventNumber: 43))
+
+    // 2. windowDidResignKey 拿不到 mouseDown 事件号时，只要鼠标在状态栏按钮内且在窗口内仍抑制重弹
+    guardState.recordAutoDismiss(uptime: 200.000, eventNumber: nil, nearStatusButton: true)
+    XCTAssertTrue(guardState.shouldSuppressReopen(uptime: 200.010, eventNumber: 44))
+
+    // 3. 点击屏幕其他位置关闭面板后，哪怕 100ms 内马上点状态栏按钮也应立即打开
+    guardState.recordAutoDismiss(uptime: 300.000, eventNumber: 50, nearStatusButton: false)
+    XCTAssertFalse(guardState.shouldSuppressReopen(uptime: 300.100, eventNumber: 51))
+    guardState.recordAutoDismiss(uptime: 310.000, eventNumber: nil, nearStatusButton: false)
+    XCTAssertFalse(guardState.shouldSuppressReopen(uptime: 310.100, eventNumber: 52))
+
+    // 4. 鼠标在状态栏按钮上因不同事件（例如右键）关闭，紧接着左键点击应正常打开
+    guardState.recordAutoDismiss(uptime: 400.000, eventNumber: 60, nearStatusButton: true)
+    XCTAssertFalse(guardState.shouldSuppressReopen(uptime: 400.080, eventNumber: 61))
+
+    // 5. 超过抑制时间窗口后应正常打开
+    guardState.recordAutoDismiss(uptime: 500.000, eventNumber: nil, nearStatusButton: true)
+    XCTAssertFalse(guardState.shouldSuppressReopen(uptime: 500.350, eventNumber: 70))
+  }
 }

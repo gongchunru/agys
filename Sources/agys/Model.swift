@@ -174,7 +174,7 @@ import SwiftUI
     }
   }
 
-  func sync(all: Bool = false) async {
+  func sync(all: Bool = false, retryFailed: Bool = false) async {
     if all && isBatchRefreshing { return }
     guard !listing, switching == nil else { return }
     listing = true
@@ -202,7 +202,7 @@ import SwiftUI
       }
       self.error = nil
       persistCache()
-      refreshDue(all: all)
+      refreshDue(all: all, retryFailed: retryFailed)
     } catch Failure.cliNotFound {
       self.error = .cliNotFound
     } catch {
@@ -210,10 +210,13 @@ import SwiftUI
     }
   }
 
-  func refreshDue(all: Bool = false) {
+  func refreshDue(all: Bool = false, retryFailed: Bool = false) {
     if all && isBatchRefreshing { return }
     let dueAccounts = ordered.filter { a in
-      all || (schedule[a.id] ?? Schedule()).due(active: a.active, minutes: minutes)
+      let itemSchedule = schedule[a.id] ?? Schedule()
+      return all
+        || (retryFailed && itemSchedule.failures > 0)
+        || itemSchedule.due(active: a.active, minutes: minutes)
     }
     guard !dueAccounts.isEmpty else { return }
     if queueTask == nil {
