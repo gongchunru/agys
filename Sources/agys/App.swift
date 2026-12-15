@@ -13,10 +13,12 @@ import SwiftUI
   private var controller: StatusBarController?
   private var refreshTask: Task<Void, Never>?
   private var pinGuardTask: Task<Void, Never>?
+  private var updateCheckTask: Task<Void, Never>?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     let model = Model()
-    let ctrl = StatusBarController(model: model)
+    let updater = Updater()
+    let ctrl = StatusBarController(model: model, updater: updater)
     ctrl.start()
     controller = ctrl
     refreshTask = Task {
@@ -34,11 +36,19 @@ import SwiftUI
         }
       }
     }
+    updateCheckTask = Task {
+      try? await Task.sleep(for: .seconds(15), tolerance: .seconds(3))
+      while !Task.isCancelled {
+        await updater.checkForUpdates(manual: false)
+        try? await Task.sleep(for: .seconds(12 * 60 * 60), tolerance: .seconds(300))
+      }
+    }
   }
 
   func applicationWillTerminate(_ notification: Notification) {
     refreshTask?.cancel()
     pinGuardTask?.cancel()
+    updateCheckTask?.cancel()
     controller?.stop()
   }
 }
@@ -95,6 +105,7 @@ struct PanelToggleGuard {
 
 @MainActor final class StatusBarController: NSObject, NSWindowDelegate {
   let model: Model
+  let updater: Updater
   private var statusItem: NSStatusItem?
   private var panel: FloatingPanel?
   private var hostingController: NSHostingController<AnyView>?
@@ -105,8 +116,9 @@ struct PanelToggleGuard {
   private var lastMeasuredSize: CGSize?
   private var toggleGuard = PanelToggleGuard()
 
-  init(model: Model) {
+  init(model: Model, updater: Updater = Updater()) {
     self.model = model
+    self.updater = updater
     super.init()
   }
 
@@ -176,7 +188,7 @@ struct PanelToggleGuard {
     visual.layer?.masksToBounds = true
 
     let root = AnyView(
-      Panel(model: model)
+      Panel(model: model, updater: updater)
         .overlay(
           RoundedRectangle(cornerRadius: 15)
             .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
@@ -251,6 +263,7 @@ struct PanelToggleGuard {
     button.highlight(true)
     installGlobalMonitor()
     Task { await model.sync(retryFailed: true) }
+    Task { await updater.checkForUpdates(manual: false) }
   }
 
   private func closePanel() {
@@ -436,6 +449,7 @@ struct PanelToggleGuard {
 
 struct Panel: View {
   @Bindable var model: Model
+  @Bindable var updater: Updater
   @AppStorage("compact") var compact = false
   @AppStorage("name") var name = true
   @AppStorage("mail") var mail = false
@@ -452,9 +466,13 @@ struct Panel: View {
   @State var cliWarningExpanded: Bool
   var l10n: L10n { L10n(language: language) }
   init(
-    model: Model, initialExpanded: Set<String> = [], initialCLIWarningExpanded: Bool = false
+    model: Model,
+    updater: Updater = Updater(),
+    initialExpanded: Set<String> = [],
+    initialCLIWarningExpanded: Bool = false
   ) {
     self.model = model
+    self.updater = updater
     _toggled = State(initialValue: initialExpanded)
     _cliWarningExpanded = State(initialValue: initialCLIWarningExpanded)
   }
@@ -555,6 +573,10 @@ struct Panel: View {
           Toggle(t.menuShowEmail, isOn: $mail)
           Divider()
           Toggle(t.menuLockActiveAccount, isOn: $model.lockActiveAccount)
+          Toggle(t.menuAutoCheckUpdates, isOn: $updater.autoCheckUpdates)
+          Button(t.menuCheckForUpdates(updater.currentVersion)) {
+            Task { await updater.checkForUpdates(manual: true) }
+          }.disabled(updater.phase.isBusy)
           Picker(t.menuAutoRefresh, selection: $model.minutes) {
             Text(t.menuManualOnly).tag(0)
             ForEach([5, 15, 30, 60], id: \.self) { n in
@@ -580,6 +602,9 @@ struct Panel: View {
         }
       }
       if let error = model.error { Text(t.errorText(error)).foregroundStyle(.orange) }
+      if updater.phase != .idle {
+        UpdateBanner(updater: updater, l10n: t)
+      }
       if !model.cliWarningSessions.isEmpty {
         CLIWarningBanner(
           sessions: model.cliWarningSessions,
@@ -1159,5 +1184,214 @@ struct CLIWarningBanner: View {
       RoundedRectangle(cornerRadius: 10)
         .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75)
     )
+  }
+}
+
+struct UpdateBanner: View {
+  let updater: Updater
+  let l10n: L10n
+
+  var body: some View {
+    switch updater.phase {
+    case .idle:
+      EmptyView()
+    case .checking:
+      HStack(spacing: 8) {
+        ProgressView().controlSize(.small)
+        Text(l10n.updateChecking).font(.callout)
+        Spacer()
+      }
+      .padding(.horizontal, 11)
+      .padding(.vertical, 8)
+      .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+      .overlay(
+        RoundedRectangle(cornerRadius: 10)
+          .strokeBorder(Color.blue.opacity(0.22), lineWidth: 0.75)
+      )
+    case .upToDate(let version):
+      HStack(spacing: 8) {
+        Image(systemName: "checkmark.circle.fill")
+          .font(.system(size: 13))
+          .foregroundStyle(.green)
+        Text(l10n.updateUpToDate(version)).font(.callout)
+        Spacer()
+        Button {
+          updater.dismissUpdate()
+        } label: {
+          Image(systemName: "xmark")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(width: 18, height: 18)
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+      }
+      .padding(.horizontal, 11)
+      .padding(.vertical, 8)
+      .background(Color.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+      .overlay(
+        RoundedRectangle(cornerRadius: 10)
+          .strokeBorder(Color.green.opacity(0.24), lineWidth: 0.75)
+      )
+    case .available(let release):
+      HStack(alignment: .center, spacing: 8) {
+        Image(systemName: "arrow.down.circle.fill")
+          .font(.system(size: 14))
+          .foregroundStyle(.blue)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(l10n.updateAvailableTitle(release.version.description))
+            .font(.callout.weight(.medium))
+            .lineLimit(1)
+          Text(l10n.updateAvailableSubtitle(updater.currentVersion))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 4)
+        HStack(spacing: 6) {
+          Button {
+            updater.openReleasePage(release)
+          } label: {
+            Image(systemName: "arrow.up.right.square")
+              .font(.system(size: 12))
+              .foregroundStyle(.secondary)
+              .frame(width: 20, height: 20)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .help(l10n.tipViewReleaseNotes)
+
+          Button(l10n.updateNowAction) {
+            Task { await updater.installUpdate(release) }
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.small)
+
+          Button {
+            updater.dismissUpdate()
+          } label: {
+            Image(systemName: "xmark")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(.secondary)
+              .frame(width: 18, height: 18)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .help(l10n.tipDismissUpdate)
+        }
+      }
+      .padding(.horizontal, 11)
+      .padding(.vertical, 9)
+      .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+      .overlay(
+        RoundedRectangle(cornerRadius: 10)
+          .strokeBorder(Color.blue.opacity(0.28), lineWidth: 0.75)
+      )
+    case .downloading(let release, let progress):
+      VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          Text(l10n.updateDownloading(release.version.description, progress: progress))
+            .font(.callout.weight(.medium))
+            .monospacedDigit()
+          Spacer()
+        }
+        if let progress {
+          ProgressView(value: progress)
+            .progressViewStyle(.linear)
+            .tint(.blue)
+        } else {
+          ProgressView()
+            .progressViewStyle(.linear)
+            .tint(.blue)
+        }
+      }
+      .padding(.horizontal, 11)
+      .padding(.vertical, 9)
+      .background(Color.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+      .overlay(
+        RoundedRectangle(cornerRadius: 10)
+          .strokeBorder(Color.blue.opacity(0.25), lineWidth: 0.75)
+      )
+    case .verifying(let release):
+      HStack(spacing: 8) {
+        ProgressView().controlSize(.small)
+        Text(l10n.updateVerifying(release.version.description))
+          .font(.callout.weight(.medium))
+        Spacer()
+      }
+      .padding(.horizontal, 11)
+      .padding(.vertical, 9)
+      .background(Color.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+      .overlay(
+        RoundedRectangle(cornerRadius: 10)
+          .strokeBorder(Color.blue.opacity(0.25), lineWidth: 0.75)
+      )
+    case .installing(let release):
+      HStack(spacing: 8) {
+        ProgressView().controlSize(.small)
+        Text(l10n.updateInstalling(release.version.description))
+          .font(.callout.weight(.medium))
+        Spacer()
+      }
+      .padding(.horizontal, 11)
+      .padding(.vertical, 9)
+      .background(Color.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+      .overlay(
+        RoundedRectangle(cornerRadius: 10)
+          .strokeBorder(Color.blue.opacity(0.25), lineWidth: 0.75)
+      )
+    case .failed(let reason, let release):
+      HStack(alignment: .center, spacing: 8) {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .font(.system(size: 13))
+          .foregroundStyle(.orange)
+        Text(l10n.updateErrorText(reason))
+          .font(.caption)
+          .foregroundStyle(.primary)
+          .fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 4)
+        HStack(spacing: 6) {
+          if reason == .checkFailed {
+            Button(l10n.updateRetryAction) {
+              Task { await updater.checkForUpdates(manual: true) }
+            }
+            .buttonStyle(.bordered)
+            .tint(.orange)
+            .controlSize(.small)
+          } else if let release, reason == .installFailed || reason == .checksumMismatch {
+            Button(l10n.updateRetryAction) {
+              Task { await updater.installUpdate(release) }
+            }
+            .buttonStyle(.bordered)
+            .tint(.orange)
+            .controlSize(.small)
+          }
+          if reason != .checkFailed {
+            Button(l10n.updateOpenReleaseAction) {
+              updater.openReleasePage(release)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+          }
+          Button {
+            updater.dismissUpdate()
+          } label: {
+            Image(systemName: "xmark")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(.secondary)
+              .frame(width: 18, height: 18)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      .padding(.horizontal, 11)
+      .padding(.vertical, 9)
+      .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+      .overlay(
+        RoundedRectangle(cornerRadius: 10)
+          .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75)
+      )
+    }
   }
 }

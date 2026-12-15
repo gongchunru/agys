@@ -810,4 +810,279 @@ extension CoreTests {
     guardState.recordAutoDismiss(uptime: 500.000, eventNumber: nil, nearStatusButton: true)
     XCTAssertFalse(guardState.shouldSuppressReopen(uptime: 500.350, eventNumber: 70))
   }
+
+  func testSemVerAndReleaseParsing() throws {
+    XCTAssertLessThan(try XCTUnwrap(SemVer("0.6.2")), try XCTUnwrap(SemVer("0.6.10")))
+    XCTAssertLessThan(try XCTUnwrap(SemVer("v0.7.0-rc.1")), try XCTUnwrap(SemVer("0.7.0")))
+    XCTAssertEqual(SemVer("v0.7"), SemVer("0.7.0"))
+    XCTAssertNil(SemVer("invalid"))
+
+    let validJSON = Data(
+      """
+      {
+        "tag_name": "v0.7.0",
+        "html_url": "https://github.com/gongchunru/agys/releases/tag/v0.7.0",
+        "body": "Auto update release",
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+          {
+            "name": "agys-0.7.0-macos-universal.zip",
+            "browser_download_url": "https://github.com/gongchunru/agys/releases/download/v0.7.0/agys-0.7.0-macos-universal.zip",
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          {
+            "name": "SHA256SUMS.txt",
+            "browser_download_url": "https://github.com/gongchunru/agys/releases/download/v0.7.0/SHA256SUMS.txt"
+          }
+        ]
+      }
+      """.utf8)
+    let parsed = try XCTUnwrap(try ReleaseInfo.parse(from: validJSON))
+    XCTAssertEqual(parsed.version, SemVer("0.7.0"))
+    XCTAssertEqual(parsed.zipAssetName, "agys-0.7.0-macos-universal.zip")
+    XCTAssertEqual(
+      parsed.zipDigestSHA256,
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    XCTAssertNotNil(parsed.checksumsURL)
+
+    let sums = Data(
+      """
+      1111111111111111111111111111111111111111111111111111111111111111  agys-0.7.0-macos-universal.dmg
+      bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *agys-0.7.0-macos-universal.zip
+      """.utf8)
+    XCTAssertEqual(
+      ReleaseInfo.parseChecksum(for: "agys-0.7.0-macos-universal.zip", in: sums),
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+    // 应忽略 prerelease 与不可信域名
+    let preJSON = Data(
+      """
+      {"tag_name":"v0.8.0-beta.1","html_url":"https://github.com/gongchunru/agys/releases/tag/v0.8.0-beta.1","prerelease":true,"assets":[]}
+      """.utf8)
+    XCTAssertNil(try ReleaseInfo.parse(from: preJSON))
+
+    let untrustedJSON = Data(
+      """
+      {"tag_name":"v0.8.0","html_url":"https://evil.example.com/release","assets":[]}
+      """.utf8)
+    XCTAssertNil(try ReleaseInfo.parse(from: untrustedJSON))
+  }
+
+  @MainActor func testUpdaterCheckThrottleSkipAndManualOverride() async {
+    final class Counter: @unchecked Sendable { var value = 0 }
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let u = Updater(defaults: suite)
+    var now = Date(timeIntervalSince1970: 1_800_000_000)
+    let fetches = Counter()
+    u.currentVersionProvider = { "0.6.2" }
+    u.nowProvider = { now }
+    let releaseJSON = Data(
+      """
+      {
+        "tag_name": "v0.7.0",
+        "html_url": "https://github.com/gongchunru/agys/releases/tag/v0.7.0",
+        "assets": [
+          {
+            "name": "agys-0.7.0-macos-universal.zip",
+            "browser_download_url": "https://github.com/gongchunru/agys/releases/download/v0.7.0/agys-0.7.0-macos-universal.zip",
+            "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          }
+        ]
+      }
+      """.utf8)
+    u.fetchData = { _ in
+      fetches.value += 1
+      return releaseJSON
+    }
+
+    // 首次自动检查命中新版本
+    await u.checkForUpdates(manual: false)
+    XCTAssertEqual(fetches.value, 1)
+    guard case .available(let found) = u.phase else {
+      return XCTFail("expected .available, got \(u.phase)")
+    }
+    XCTAssertEqual(found.version, SemVer("0.7.0"))
+
+    // 12 小时内的自动检查应被节流
+    now = now.addingTimeInterval(3600)
+    await u.checkForUpdates(manual: false)
+    XCTAssertEqual(fetches.value, 1)
+
+    // 忽略该版本后，超过 12 小时的自动检查不应再次打扰
+    u.dismissUpdate()
+    XCTAssertEqual(u.phase, .idle)
+    now = now.addingTimeInterval(13 * 3600)
+    await u.checkForUpdates(manual: false)
+    XCTAssertEqual(fetches.value, 2)
+    XCTAssertEqual(u.phase, .idle)
+
+    // 手动检查应忽略跳过标记并展示新版本
+    await u.checkForUpdates(manual: true)
+    XCTAssertEqual(fetches.value, 3)
+    if case .available(let manualFound) = u.phase {
+      XCTAssertEqual(manualFound.version, SemVer("0.7.0"))
+    } else {
+      XCTFail("manual check should surface skipped version")
+    }
+  }
+
+  @MainActor func testUpdaterInstallVerifiesChecksumBundleAndLaunchesReplacer() async throws {
+    let fm = FileManager.default
+    let workDir = fm.temporaryDirectory.appendingPathComponent(
+      "agys-updater-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: workDir) }
+    try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+    // 构造一个合法的模拟新版 agys.app 并真实打成 zip
+    let fakeApp = workDir.appendingPathComponent("agys.app", isDirectory: true)
+    let macosDir = fakeApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+    try fm.createDirectory(at: macosDir, withIntermediateDirectories: true)
+    let execURL = macosDir.appendingPathComponent("agys")
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: execURL)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+    let plist = """
+      <plist version="1.0"><dict>
+      <key>CFBundleIdentifier</key><string>io.github.gongchunru.agys</string>
+      <key>CFBundleExecutable</key><string>agys</string>
+      <key>CFBundleShortVersionString</key><string>0.7.0</string>
+      </dict></plist>
+      """
+    try Data(plist.utf8).write(to: fakeApp.appendingPathComponent("Contents/Info.plist"))
+
+    let zipURL = workDir.appendingPathComponent("agys-0.7.0-macos-universal.zip")
+    let zipProc = Process()
+    zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+    zipProc.arguments = ["-c", "-k", "--keepParent", fakeApp.path, zipURL.path]
+    try zipProc.run()
+    zipProc.waitUntilExit()
+    XCTAssertEqual(zipProc.terminationStatus, 0)
+
+    let expectedHash = try UpdateInstaller.sha256Hex(of: zipURL)
+    let sumsData = Data("\(expectedHash)  agys-0.7.0-macos-universal.zip\n".utf8)
+    let destApp = workDir.appendingPathComponent("Installed/agys.app")
+
+    final class LaunchState: @unchecked Sendable {
+      var launched = false
+      var dest: URL?
+      var tempRoot: URL?
+      var newAppExists = false
+    }
+    let state = LaunchState()
+
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let u = Updater(defaults: suite)
+    u.currentVersionProvider = { "0.6.2" }
+    u.currentBundleURLProvider = { destApp }
+    u.canReplaceInPlaceCheck = { _ in true }
+    u.verifyCodeSign = { _ in true }
+    u.downloadFile = { _, dst, onProgress in
+      onProgress(0.5)
+      try FileManager.default.copyItem(at: zipURL, to: dst)
+      onProgress(1.0)
+      return dst
+    }
+    u.fetchData = { _ in sumsData }
+
+    let release = ReleaseInfo(
+      version: try XCTUnwrap(SemVer("0.7.0")),
+      tagName: "v0.7.0",
+      htmlURL: URL(string: "https://github.com/gongchunru/agys/releases/tag/v0.7.0")!,
+      zipAssetName: "agys-0.7.0-macos-universal.zip",
+      zipDownloadURL: URL(
+        string:
+          "https://github.com/gongchunru/agys/releases/download/v0.7.0/agys-0.7.0-macos-universal.zip"
+      )!,
+      zipDigestSHA256: expectedHash,
+      checksumsURL: URL(
+        string: "https://github.com/gongchunru/agys/releases/download/v0.7.0/SHA256SUMS.txt")!,
+      notes: ""
+    )
+
+    // 1. 校验和不匹配时必须直接拦截，不触发替换
+    let badRelease = ReleaseInfo(
+      version: release.version, tagName: release.tagName, htmlURL: release.htmlURL,
+      zipAssetName: release.zipAssetName, zipDownloadURL: release.zipDownloadURL,
+      zipDigestSHA256: String(repeating: "f", count: 64), checksumsURL: nil, notes: "")
+    var terminated = false
+    u.launchReplaceAndRelaunch = { _, _, _, _ in state.launched = true }
+    u.terminateApp = { terminated = true }
+
+    await u.installUpdate(badRelease)
+    XCTAssertEqual(u.phase, .failed(.checksumMismatch, badRelease))
+    XCTAssertFalse(state.launched)
+    XCTAssertFalse(terminated)
+
+    // 2. 路径不可写时应给出清晰错误
+    u.canReplaceInPlaceCheck = { _ in false }
+    await u.installUpdate(release)
+    XCTAssertEqual(u.phase, .failed(.notWritableLocation, release))
+
+    // 3. 完整链路校验通过后触发替换脚本并退出旧进程
+    u.canReplaceInPlaceCheck = { _ in true }
+    u.launchReplaceAndRelaunch = { _, newApp, dest, tempRoot in
+      state.launched = true
+      state.dest = dest
+      state.tempRoot = tempRoot
+      state.newAppExists = FileManager.default.fileExists(atPath: newApp.path)
+    }
+    await u.installUpdate(release)
+    if let tempRoot = state.tempRoot {
+      try? fm.removeItem(at: tempRoot)
+    }
+    XCTAssertTrue(state.launched)
+    XCTAssertTrue(state.newAppExists)
+    XCTAssertTrue(terminated)
+    XCTAssertEqual(state.dest, destApp)
+  }
+
+  @MainActor func testUpdateBannerVisualRender() throws {
+    let suite = UserDefaults(suiteName: UUID().uuidString)!
+    let m = Model(cacheURL: nil, defaults: suite)
+    m.accounts = [
+      Account(number: 1, email: "alpha@example.org", alias: "Alpha", active: true),
+      Account(number: 2, email: "beta@example.org", alias: "Beta", active: false),
+    ]
+    let base = String(decoding: fixture, as: UTF8.self)
+    for a in m.accounts {
+      m.quotas[a.id] = try Quota.read(
+        Data(base.replacingOccurrences(of: "a@example.org", with: a.email).utf8),
+        email: a.email)
+    }
+    let u = Updater(defaults: suite)
+    u.currentVersionProvider = { "0.6.2" }
+    u.phase = .available(
+      ReleaseInfo(
+        version: try XCTUnwrap(SemVer("0.7.0")),
+        tagName: "v0.7.0",
+        htmlURL: URL(string: "https://github.com/gongchunru/agys/releases/tag/v0.7.0")!,
+        zipAssetName: "agys-0.7.0-macos-universal.zip",
+        zipDownloadURL: URL(
+          string:
+            "https://github.com/gongchunru/agys/releases/download/v0.7.0/agys-0.7.0-macos-universal.zip"
+        )!,
+        zipDigestSHA256: String(repeating: "a", count: 64),
+        checksumsURL: nil,
+        notes: ""
+      )
+    )
+
+    let prefs = UserDefaults(suiteName: UUID().uuidString)!
+    prefs.set(true, forKey: "compact")
+    prefs.set(true, forKey: "rings")
+    prefs.set(true, forKey: "mail")
+    prefs.set(AppLanguage.zh.rawValue, forKey: "language")
+
+    let renderer = ImageRenderer(
+      content: Panel(model: m, updater: u)
+        .defaultAppStorage(prefs)
+        .background(.background)
+        .environment(\.colorScheme, .dark))
+    renderer.scale = 2
+    let rep = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+    XCTAssertEqual(rep.pixelsWide, 1000)
+    let out = NSTemporaryDirectory() + "agys-update-banner-zh.png"
+    try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+    print(out)
+  }
 }

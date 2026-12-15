@@ -37,6 +37,7 @@ A lightweight native macOS 15+ menu bar app for monitoring multi-account Gemini 
 - **Running CLI warning on switch**: Detects active `agy` CLI terminal sessions after switching accounts (excluding `Gemini.app --hub` and sessions already using the target account) and offers an expandable banner to inspect or close them individually or all at once.
 - **Optional active account lock**: Enable **Lock Active Account (Anti-Overwrite)** in the `•••` menu to run a local-only 10-second Keychain guard (no remote quota requests) that restores the locked account if an older `agy` CLI overwrites Keychain during token refresh, while still following explicit `agyx use` switches.
 - **Bilingual UI**: Supports English and Simplified Chinese, following the macOS system language by default with live switching in the `•••` menu.
+- **Built-in auto-updates**: Checks GitHub Releases automatically every 12 hours (or manually via the `•••` menu), downloads the Universal `.zip`, verifies its SHA-256 checksum, bundle identity, and code signature, and replaces & relaunches `agys.app` in place with rollback protection.
 
 ## Requirements
 
@@ -93,7 +94,7 @@ open ~/Applications/agys.app
   - **Ring**: Switch between numeric and progress ring views
   - **Layout**: Expand all accounts or switch back to compact list
   - **Refresh**: Refresh quota for all accounts via staggered queue
-  - **`•••` Menu**: Add account, import current account, remove spare account, display options, active account lock, auto-refresh interval, language, quit
+  - **`•••` Menu**: Add account, import current account, remove spare account, display options, active account lock, auto-update toggle & manual update check, auto-refresh interval, language, quit
 - **Account rows**:
   - **Number badge**: Click to set a local nickname (leave empty to restore default)
   - **Row body or chevron**: Expand or collapse per-model breakdown for that account

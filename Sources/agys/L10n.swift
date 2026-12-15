@@ -151,6 +151,65 @@ struct L10n: Sendable {
   var tipDismissWarning: String { en ? "Dismiss warning" : "忽略提醒" }
   func cliStarted(_ text: String) -> String { en ? "Started \(text)" : "启动于 \(text)" }
 
+  var menuAutoCheckUpdates: String {
+    en ? "Automatically Check for Updates" : "自动检查更新"
+  }
+  func menuCheckForUpdates(_ version: String) -> String {
+    en ? "Check for Updates… (v\(version))" : "检查更新… (v\(version))"
+  }
+  var updateChecking: String { en ? "Checking for updates…" : "正在检查更新…" }
+  func updateUpToDate(_ version: String) -> String {
+    en ? "You're up to date (v\(version))" : "当前已是最新版本 (v\(version))"
+  }
+  func updateAvailableTitle(_ version: String) -> String {
+    en ? "Update available: v\(version)" : "发现新版本 v\(version)"
+  }
+  func updateAvailableSubtitle(_ current: String) -> String {
+    en
+      ? "Current v\(current) · Downloads, verifies SHA-256, and relaunches"
+      : "当前 v\(current) · 下载并校验 SHA-256 后自动替换重启"
+  }
+  var updateNowAction: String { en ? "Update & Relaunch" : "更新并重启" }
+  var updateRetryAction: String { en ? "Retry" : "重试" }
+  var updateOpenReleaseAction: String { en ? "Download Page" : "打开下载页" }
+  var tipViewReleaseNotes: String { en ? "View release notes on GitHub" : "在 GitHub 查看更新日志" }
+  var tipDismissUpdate: String { en ? "Skip this version" : "忽略此版本" }
+  func updateDownloading(_ version: String, progress: Double?) -> String {
+    if let progress {
+      let pct = Int((progress * 100).rounded())
+      return en ? "Downloading v\(version) (\(pct)%)…" : "正在下载 v\(version) (\(pct)%)…"
+    }
+    return en ? "Downloading v\(version)…" : "正在下载 v\(version)…"
+  }
+  func updateVerifying(_ version: String) -> String {
+    en ? "Verifying v\(version) package…" : "正在校验 v\(version) 安装包…"
+  }
+  func updateInstalling(_ version: String) -> String {
+    en ? "Installing v\(version) and relaunching…" : "正在安装 v\(version) 并重启…"
+  }
+  func updateErrorText(_ error: UpdateFailure) -> String {
+    switch error {
+    case .checkFailed:
+      return en ? "Could not check for updates. Check network." : "检查更新失败，请检查网络连接"
+    case .missingPackage:
+      return en ? "No downloadable zip package found in release." : "该版本未提供自动更新压缩包，请手动下载"
+    case .missingChecksum:
+      return en ? "Release checksum missing; please update manually." : "缺少安装包校验和，为安全起见请手动下载"
+    case .checksumMismatch:
+      return en ? "SHA-256 verification failed. Update aborted." : "安装包 SHA-256 校验不通过，已中止更新"
+    case .invalidPackage:
+      return en ? "Downloaded app bundle is invalid." : "下载的应用包校验无效，已中止更新"
+    case .signatureInvalid:
+      return en ? "App signature verification failed." : "安装包代码签名验证失败，已中止更新"
+    case .notWritableLocation:
+      return en
+        ? "Current app folder is read-only. Download and drag manually."
+        : "当前应用所在目录不可写，请打开下载页手动替换"
+    case .installFailed:
+      return en ? "Update failed. Try again or download manually." : "更新安装失败，请重试或手动下载"
+    }
+  }
+
   func errorText(_ error: ModelError) -> String {
     switch error {
     case .cliNotFound:
