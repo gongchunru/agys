@@ -160,6 +160,18 @@ struct PanelToggleGuard {
     }
   }
 
+  static func roundedMask(radius: CGFloat) -> NSImage {
+    let edge = radius * 2 + 1
+    let img = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
+      NSColor.black.setFill()
+      NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+      return true
+    }
+    img.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+    img.resizingMode = .stretch
+    return img
+  }
+
   private func buildPanel() {
     let p = FloatingPanel(
       contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: 200),
@@ -183,9 +195,9 @@ struct PanelToggleGuard {
     visual.blendingMode = .behindWindow
     visual.state = .active
     visual.autoresizingMask = [.width, .height]
-    visual.wantsLayer = true
-    visual.layer?.cornerRadius = 15
-    visual.layer?.masksToBounds = true
+    // 用 maskImage 裁圆角：layer.cornerRadius 裁不掉 behindWindow 模糊层，
+    // 四角会露出方形白边，窗口阴影也会按矩形算。
+    visual.maskImage = Self.roundedMask(radius: 15)
 
     let root = AnyView(
       Panel(model: model, updater: updater)
