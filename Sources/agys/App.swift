@@ -512,11 +512,11 @@ struct Panel: View {
     let saved = UserDefaults.standard.string(forKey: key(a)) ?? ""
     return saved.isEmpty ? model.defaultDisplayName(for: a) : saved
   }
-  func showToast(_ message: String) {
+  func showToast(_ message: String, seconds: Double = 2.8) {
     toastTask?.cancel()
     toastMessage = message
     toastTask = Task {
-      try? await Task.sleep(for: .seconds(2.8))
+      try? await Task.sleep(for: .seconds(seconds))
       guard !Task.isCancelled else { return }
       toastMessage = nil
     }
@@ -757,6 +757,11 @@ struct Panel: View {
     }.padding(15).frame(width: StatusBarController.panelWidth)
       .fixedSize(horizontal: false, vertical: true)
       .focusEffectDisabled()
+      .onChange(of: model.quotaLimitedImport) { _, email in
+        guard let email else { return }
+        showToast(l10n.importQuotaLimited(email), seconds: 10)
+        model.quotaLimitedImport = nil
+      }
       .onChange(of: model.cliWarningSessions.isEmpty) { _, isEmpty in
         if isEmpty { cliWarningExpanded = false }
       }

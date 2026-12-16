@@ -180,8 +180,16 @@ func main() async -> Int32 {
 
     case "import":
       let alias = option("--alias", in: &args)
-      let email = try Switcher.importCurrent(alias: alias, store: store)
-      out("saved \(email)")
+      let r = try Switcher.importCurrent(alias: alias, store: store)
+      out("saved \(r.email)")
+      if r.quotaLimited {
+        FileHandle.standardError.write(Data("""
+          note: this sign-in came from agy's new login (agy 1.5.30+). Google returns no Gemini / Claude quota \
+          for it, so agys cannot show this account's quota.
+          Run `agys add` and sign in with \(r.email) to fix it.
+
+          """.utf8))
+      }
 
     case "alias":
       guard args.count >= 2 else { fail("usage: agys alias ACCOUNT NAME") }

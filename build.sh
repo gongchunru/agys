@@ -20,8 +20,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>agys</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>31</string>
-<key>CFBundleShortVersionString</key><string>0.8.7</string>
+<key>CFBundleVersion</key><string>32</string>
+<key>CFBundleShortVersionString</key><string>0.8.8</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>
 </dict></plist>

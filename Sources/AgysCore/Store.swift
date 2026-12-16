@@ -197,6 +197,8 @@ public struct StoredToken: Equatable, Sendable {
   public var tokenType: String
   public var expiry: Date?
   public var expiresIn: Int
+  /// agy 统一登录轨道的 token（签发给另一个 OAuth 客户端）
+  public var unified = false
 
   public init(accessToken: String, refreshToken: String, tokenType: String = "Bearer", expiry: Date?, expiresIn: Int) {
     self.accessToken = accessToken
@@ -213,14 +215,17 @@ public struct StoredToken: Equatable, Sendable {
     tokenType = (obj["token_type"] as? String) ?? "Bearer"
     expiry = Self.parseExpiry(obj["expiry"])
     expiresIn = (obj["expires_in"] as? Int) ?? 3599
+    unified = (obj["unified"] as? Bool) ?? false
   }
 
   /// agys 条目格式：expiry 为 UTC 毫秒。
   public func storeJSON() -> [String: Any] {
-    [
+    var obj: [String: Any] = [
       "access_token": accessToken, "refresh_token": refreshToken, "token_type": tokenType,
       "expiry": expiry.map(AgysStore.isoMillis) ?? "", "expires_in": expiresIn,
     ]
+    if unified { obj["unified"] = true }
+    return obj
   }
 
   /// agy 条目格式：expiry 为本地时区、微秒精度（与 agy 自己写的一致）。
@@ -256,40 +261,180 @@ public struct StoredToken: Equatable, Sendable {
   }
 }
 
-/// agy 自己的登录态：钥匙串 gemini/antigravity。
+/// agy 自己的登录态。
+///
+/// agy 有两条"轨道"，每条都是"钥匙串为主、文件兜底"（钥匙串写失败时 agy 改写文件并清掉钥匙串项，
+/// 见 google-antigravity/antigravity-cli#2591）：
+/// - 旧轨道：钥匙串 gemini/antigravity，文件 ~/.gemini/antigravity-cli/antigravity-oauth-token
+/// - 统一登录（agy 1.5.30+ 的 `agy login`）：钥匙串 gemini/antigravity-unified，
+///   文件 antigravity-oauth-token-unified；标记文件 ~/.gemini/antigravity-unified-session
+///   （文件模式下为 antigravity-oauth-token-unified-session）存在时 agy 只读统一登录这条。
+/// 做法与 yetone/magpie 648fbe7、stablyai/orca#67122 一致：切到旧轨道账号时写旧轨道并删标记，
+/// 不删统一登录的 token。
 public struct AgyCredential: Sendable {
   public static let service = "gemini"
   public static let account = "antigravity"
+  public static let unifiedAccount = "antigravity-unified"
+
+  public enum Slot: Sendable, Equatable { case legacy, unified }
 
   public let email: String?
   public let token: StoredToken?
   public let writerID: String?
   public let authMethod: String?
+  public let unified: Bool
+  /// agy 写的其他字段（如统一登录的 tier_display_name），同一账号重写时原样保留。
+  public var extras: Data? = nil
 
-  public static func read() -> AgyCredential? {
-    guard let raw = Keychain.read(service: service, account: account),
-      let obj = Keychain.decodeJSON(raw)
-    else { return nil }
-    return AgyCredential(
-      email: obj["id_token_email"] as? String,
-      token: (obj["token"] as? [String: Any]).flatMap(StoredToken.init),
-      writerID: obj["writer_id"] as? String,
-      authMethod: obj["auth_method"] as? String)
+  static let knownKeys: Set<String> = ["token", "auth_method", "id_token_email", "writer_id", "unified"]
+
+  // MARK: 位置
+
+  public struct Paths: Sendable {
+    public let home: URL
+    public init(home: URL) { self.home = home }
+    public static var current: Paths { Paths(home: URL(fileURLWithPath: AgysStore.realHome)) }
+    public var legacyFile: URL { home.appendingPathComponent(".gemini/antigravity-cli/antigravity-oauth-token") }
+    public var unifiedFile: URL { URL(fileURLWithPath: legacyFile.path + "-unified") }
+    public var desktopFlag: URL { home.appendingPathComponent(".gemini/antigravity-unified-session") }
+    public var fileFlag: URL { URL(fileURLWithPath: legacyFile.path + "-unified-session") }
+    func file(_ slot: Slot) -> URL { slot == .unified ? unifiedFile : legacyFile }
   }
 
-  /// 写入 agy 登录态：沿用已有 writer_id，auth_method 默认 consumer。
+  /// 钥匙串读写，测试时替换成内存实现。
+  public struct Store: Sendable {
+    public var read: @Sendable (_ account: String) -> String?
+    public var write: @Sendable (_ account: String, _ json: [String: Any]) throws -> Void
+    public static let system = Store(
+      read: { Keychain.read(service: AgyCredential.service, account: $0) },
+      write: { try Keychain.write(service: AgyCredential.service, account: $0, json: $1) })
+  }
+
+  static func keychainAccount(_ slot: Slot) -> String { slot == .unified ? unifiedAccount : account }
+
+  /// AGY_UNIFIED_LOGIN 默认开启，设为 0/false/off/no 时 agy 不走统一登录。
+  static func unifiedEnabled(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+    guard let v = env["AGY_UNIFIED_LOGIN"]?.lowercased() else { return true }
+    return !["0", "false", "off", "no"].contains(v)
+  }
+
+  /// agy 现在读哪条轨道：有标记文件就是统一登录。
+  public static func activeSlot(paths: Paths = .current, env: [String: String] = ProcessInfo.processInfo.environment) -> Slot {
+    guard unifiedEnabled(env) else { return .legacy }
+    let fm = FileManager.default
+    return fm.fileExists(atPath: paths.desktopFlag.path) || fm.fileExists(atPath: paths.fileFlag.path)
+      ? .unified : .legacy
+  }
+
+  // MARK: 读
+
+  /// agy 当前使用的登录态：标记在时先读统一登录（读不到再读旧轨道），否则只读旧轨道。
+  public static func read(paths: Paths = .current, keychain: Store = .system,
+                          env: [String: String] = ProcessInfo.processInfo.environment) -> AgyCredential? {
+    switch activeSlot(paths: paths, env: env) {
+    case .unified:
+      return read(.unified, paths: paths, keychain: keychain) ?? read(.legacy, paths: paths, keychain: keychain)
+    case .legacy:
+      return read(.legacy, paths: paths, keychain: keychain)
+    }
+  }
+
+  /// 一条轨道：先钥匙串，再兜底文件（与 agy 的顺序一致）。
+  static func read(_ slot: Slot, paths: Paths, keychain: Store) -> AgyCredential? {
+    if let raw = keychain.read(keychainAccount(slot)), let obj = Keychain.decodeJSON(raw) {
+      return parse(obj, slot: slot)
+    }
+    return readFile(at: paths.file(slot), slot: slot)
+  }
+
+  static func readFile(at url: URL, slot: Slot = .legacy) -> AgyCredential? {
+    guard let data = try? Data(contentsOf: url),
+      let obj = Keychain.decodeJSON(String(decoding: data, as: UTF8.self))
+    else { return nil }
+    return parse(obj, slot: slot)
+  }
+
+  static func parse(_ obj: [String: Any], slot: Slot = .legacy) -> AgyCredential {
+    let unified = (obj["unified"] as? Bool) ?? (slot == .unified)
+    var token = (obj["token"] as? [String: Any]).flatMap(StoredToken.init)
+    token?.unified = unified
+    let rest = obj.filter { !knownKeys.contains($0.key) }
+    return AgyCredential(
+      email: obj["id_token_email"] as? String,
+      token: token,
+      writerID: obj["writer_id"] as? String,
+      authMethod: obj["auth_method"] as? String,
+      unified: unified,
+      extras: rest.isEmpty ? nil : try? JSONSerialization.data(withJSONObject: rest))
+  }
+
+  // MARK: 写
+
+  /// 写入 agy 登录态：沿用同一轨道上已有的 writer_id / auth_method（默认 consumer）。
   public static func json(email: String, token: StoredToken, previous: AgyCredential?) -> [String: Any] {
-    var obj: [String: Any] = [
+    var obj: [String: Any] = [:]
+    if let prev = previous, let e = prev.email, e.caseInsensitiveCompare(email) == .orderedSame,
+      let data = prev.extras, let rest = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    {
+      obj = rest
+    }
+    obj.merge([
       "token": token.agyJSON(),
       "auth_method": previous?.authMethod ?? "consumer",
       "id_token_email": email,
-    ]
+    ]) { $1 }
     if let w = previous?.writerID { obj["writer_id"] = w }
+    if token.unified { obj["unified"] = true }
     return obj
   }
 
-  public static func write(email: String, token: StoredToken) throws {
-    try Keychain.write(service: service, account: account, json: json(email: email, token: token, previous: read()))
+  /// 按 token 所属轨道写入，再调整标记文件让 agy 读这条轨道。
+  public static func write(email: String, token: StoredToken, paths: Paths = .current, keychain: Store = .system) throws {
+    let slot: Slot = token.unified ? .unified : .legacy
+    let previous = read(slot, paths: paths, keychain: keychain)
+    let obj = json(email: email, token: token, previous: previous)
+    let file = paths.file(slot)
+    let fileExists = FileManager.default.fileExists(atPath: file.path)
+    let keychainExists = keychain.read(keychainAccount(slot)) != nil
+    switch slot {
+    case .legacy:
+      // 已实测：钥匙串无此项时 agy 会读兜底文件
+      if fileExists || !keychainExists { try writeFile(at: file, json: obj) }
+      if keychainExists { try keychain.write(account, obj) }
+      for flag in [paths.desktopFlag, paths.fileFlag] {
+        do { try FileManager.default.removeItem(at: flag) } catch CocoaError.fileNoSuchFile {
+        } catch {
+          throw AgysError("agy would keep using its unified sign-in: cannot remove \(flag.path)")
+        }
+      }
+    case .unified:
+      // 桌面模式下 agy 以钥匙串为主
+      if keychainExists || !fileExists { try keychain.write(unifiedAccount, obj) }
+      if fileExists { try writeFile(at: file, json: obj) }
+      let fm = FileManager.default
+      if !fm.fileExists(atPath: paths.desktopFlag.path), !fm.fileExists(atPath: paths.fileFlag.path) {
+        try fm.createDirectory(at: paths.desktopFlag.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard fm.createFile(atPath: paths.desktopFlag.path, contents: Data(), attributes: [.posixPermissions: 0o600])
+        else { throw AgysError("failed to create \(paths.desktopFlag.path)") }
+      }
+    }
+  }
+
+  /// 原子写入，权限 600（与 agy 自己创建的一致）。
+  static func writeFile(at url: URL, json: [String: Any]) throws {
+    let fm = FileManager.default
+    let dir = url.deletingLastPathComponent()
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let data = try JSONSerialization.data(withJSONObject: json, options: [.withoutEscapingSlashes])
+    let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).agys-\(getpid())")
+    guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+      throw AgysError("failed to write \(url.path)")
+    }
+    if rename(tmp.path, url.path) != 0 {
+      try? fm.removeItem(at: tmp)
+      throw AgysError("failed to write \(url.path)")
+    }
+    guard readFile(at: url) != nil else { throw AgysError("failed to verify \(url.path)") }
   }
 }
 

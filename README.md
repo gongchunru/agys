@@ -63,6 +63,8 @@ agys alias ACCOUNT NAME      set a short name
 agys rm ACCOUNT              remove a saved account
 ```
 
+> **Add accounts with `Add Account` / `agys add`.** An account signed in only through a new `agy` (1.5.30+, e.g. `agy login`) and then imported cannot show Gemini / Claude quota: Google returns no per-group quota for that sign-in. agys warns when this happens; signing in with the same account via `Add Account` fixes it.
+
 `ACCOUNT` can be a number from `agys ls`, an email, an alias, a unique prefix, or `next`. Data stays compatible with earlier versions (`~/.config/agys/` and the `agys` Keychain items; legacy `~/.config/agyx/` is read as a fallback).
 
 > **Menu bar shows `—` with a single account?** The menu bar follows the account marked `*` in `agys ls` (the one `agy` is currently signed in with). If none is marked — e.g. you only ran `add` — it falls back to the lowest remaining quota across all accounts. Run `agys use 1` to make an account current.

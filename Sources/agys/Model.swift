@@ -57,6 +57,8 @@ import SwiftUI
   var listing = false
   var login: Task<Void, Never>?
   var error: ModelError?
+  /// 导入的是统一登录（查不到分组额度）的账号，提示改用「添加账号」
+  var quotaLimitedImport: String?
   var cliWarningSessions: [RunningCLISession] = []
   var terminatingPIDs: Set<Int32> = []
   var lastPinRestoredAt: Date?
@@ -231,12 +233,22 @@ import SwiftUI
     }
   }
 
+  nonisolated static func quotaLimitedEmail(from output: Data) -> String? {
+    let text = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard text.hasPrefix("quota-limited ") else { return nil }
+    let email = String(text.dropFirst("quota-limited ".count))
+    return email.isEmpty ? nil : email
+  }
+
   func manage(_ action: [String]) {
     guard !listing, switching == nil, login == nil, busy.isEmpty else { return }
     listing = true
     Task {
       do {
-        _ = try await run(action)
+        let output = try await run(action)
+        if action.first == "import", let email = Self.quotaLimitedEmail(from: output) {
+          quotaLimitedImport = email
+        }
         if action.first == "rm", action.count > 1 {
           quotas[action[1]] = nil
           profileNames[action[1]] = nil

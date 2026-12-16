@@ -1629,4 +1629,10 @@ extension CoreTests {
       print(out)
     }
   }
+
+  func testQuotaLimitedImportOutputParsing() {
+    XCTAssertEqual(Model.quotaLimitedEmail(from: Data("quota-limited a@example.com\n".utf8)), "a@example.com")
+    XCTAssertNil(Model.quotaLimitedEmail(from: Data()))
+    XCTAssertNil(Model.quotaLimitedEmail(from: Data("saved a@example.com".utf8)))
+  }
 }

@@ -81,6 +81,11 @@ struct L10n: Sendable {
   var menuRingMode: String { en ? "Ring Quota Style" : "圆环展示额度" }
   var menuShowName: String { en ? "Show Account Name" : "显示账号名" }
   var menuShowEmail: String { en ? "Show Full Email" : "显示邮箱（完整）" }
+  func importQuotaLimited(_ email: String) -> String {
+    en
+      ? "\(email) came from agy's new sign-in, which can't show quota. Use Add Account and sign in with this account."
+      : "\(email) 是在新版 agy 里登录的，查不到额度。请点「添加账号」，用这个账号重新登录一次。"
+  }
   var menuInstallCLI: String { en ? "Install Command Line Tool (agys)" : "安装命令行工具 agys" }
   var menuCLIInstalled: String { en ? "Command Line Tool Installed ✓" : "命令行工具 agys 已安装 ✓" }
   func cliInstalled(_ path: String, backup: String?, onPath: Bool) -> String {

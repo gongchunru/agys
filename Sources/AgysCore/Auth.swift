@@ -109,6 +109,8 @@ public actor AuthService {
 
   private var accessTokens: [String: (token: String, expiry: Date)] = [:]
   private var client: OAuthClient?
+  /// 统一登录 token 的客户端（与普通账号的不同）；nil 表示还没找，.some(nil) 表示找过没找到。
+  private var unifiedClient: OAuthClient??
 
   public init() {}
 
@@ -126,7 +128,15 @@ public actor AuthService {
       accessTokens[email] = (tok.accessToken, exp)
       return tok.accessToken
     }
-    let c = try await oauthClient(store: store)
+    if tok.unified, let adopted = Self.adoptFromAgy(email: email, token: tok) {
+      // 统一登录的 token 由 agy 自己续期：agy 正在用这个账号且它手里的更新时直接采用
+      try? store.saveToken(adopted, for: email)
+      accessTokens[email] = (adopted.accessToken, adopted.expiry ?? Date().addingTimeInterval(3000))
+      return adopted.accessToken
+    }
+    let c = tok.unified
+      ? try await unifiedOAuthClient(store: store, refreshToken: tok.refreshToken)
+      : try await oauthClient(store: store)
     let fresh = try await Self.refresh(tok.refreshToken, client: c)
     tok.accessToken = fresh.accessToken
     tok.expiry = fresh.expiry
@@ -147,6 +157,46 @@ public actor AuthService {
   }
 
   public func invalidate(email: String) { accessTokens[email] = nil }
+
+  /// agy 当前登录的就是这个账号、且它的 token 仍有效时，取 agy 的。
+  static func adoptFromAgy(email: String, token: StoredToken) -> StoredToken? {
+    guard let cred = AgyCredential.read(), let e = cred.email,
+      e.caseInsensitiveCompare(email) == .orderedSame,
+      var t = cred.token, t.isFresh
+    else { return nil }
+    t.unified = token.unified
+    return t
+  }
+
+  /// 统一登录 token 的 OAuth 客户端：先读缓存，没有就在 agy 程序的候选里用这个 refresh token 试出来。
+  /// 试不出来时（Google 只允许 agy 自己续期）给出明确提示，并在本进程内不再重试。
+  func unifiedOAuthClient(store: AgysStore, refreshToken: String) async throws -> OAuthClient {
+    let notFound = AgysError(
+      "this account signed in with agy's new unified login, which agys cannot renew; "
+        + "run `agy` with this account once (it renews the token), then retry")
+    if let cached = unifiedClient {
+      guard let cached else { throw notFound }
+      return cached
+    }
+    if let raw = Keychain.read(service: store.service, account: "__client_unified__"),
+      let obj = Keychain.decodeJSON(raw),
+      let id = obj["client_id"] as? String, let secret = obj["client_secret"] as? String
+    {
+      let c = OAuthClient(id: id, secret: secret)
+      unifiedClient = .some(c)
+      return c
+    }
+    let legacy = try? await oauthClient(store: store)
+    let candidates = Self.allCandidates().filter { $0 != legacy }
+    for c in candidates where (try? await Self.refresh(refreshToken, client: c)) != nil {
+      unifiedClient = .some(c)
+      try? Keychain.write(service: store.service, account: "__client_unified__",
+                          json: ["client_id": c.id, "client_secret": c.secret])
+      return c
+    }
+    unifiedClient = .some(nil)
+    throw notFound
+  }
 
   public struct Refreshed: Sendable {
     public let accessToken: String
@@ -213,16 +263,57 @@ public actor AuthService {
     else { return nil }
     let (ids, secrets) = AgyLocator.clientCandidates(in: data)
     var tokens: [String] = []
-    if let rt = AgyCredential.read()?.token?.refreshToken { tokens.append(rt) }
+    // 只用旧轨道的 token 验证：统一登录的 token 属于另一个客户端
+    if let t = AgyCredential.read()?.token, !t.unified { tokens.append(t.refreshToken) }
     for e in store.entries() ?? [] {
-      if let rt = store.token(for: e.email)?.refreshToken { tokens.append(rt) }
+      if let t = store.token(for: e.email), !t.unified { tokens.append(t.refreshToken) }
       if tokens.count >= 2 { break }
     }
-    guard let rt = tokens.first,
-      let c = await Self.findWorkingClient(ids: ids, secrets: secrets, refreshToken: rt)
-    else { return nil }
-    Self.cacheClient(c, binary: bin, store: store)
-    return c
+    let ordered = Self.regularFirst(ids)
+    if let rt = tokens.first,
+      let c = await Self.findWorkingClient(ids: ordered, secrets: secrets, refreshToken: rt)
+    {
+      Self.cacheClient(c, binary: bin, store: store)
+      return c
+    }
+    // 新机器上没有可用的普通 token（比如只用 `agy login` 统一登录过）：按指纹认出普通客户端，再验证 secret
+    for id in ordered where Self.fingerprint(id) == Self.regularClientFingerprint {
+      for secret in secrets {
+        let c = OAuthClient(id: id, secret: secret)
+        if await Self.pairIsValid(c) {
+          Self.cacheClient(c, binary: bin, store: store)
+          return c
+        }
+      }
+    }
+    return nil
+  }
+
+  /// 普通（旧轨道）客户端 id 的 SHA-256 前 16 位。agy 程序里有 7 个客户端 id，
+  /// 统一登录用的是另一个，它的 token 查额度只返回"All Models"（已实测），所以 agys 固定用普通客户端。
+  static let regularClientFingerprint = "bf00c418024ba6bf"
+
+  static func fingerprint(_ id: String) -> String {
+    SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined().prefix(16).description
+  }
+
+  static func regularFirst(_ ids: [String], fingerprint fp: String = regularClientFingerprint) -> [String] {
+    ids.filter { fingerprint($0) == fp } + ids.filter { fingerprint($0) != fp }
+  }
+
+  /// 不用真实 token 验证一对 id/secret：配对正确时 Google 对假 refresh token 回 invalid_grant，secret 不对回 invalid_client。
+  static func pairIsValid(_ c: OAuthClient) async -> Bool {
+    do {
+      _ = try await tokenRequest([
+        "client_id": c.id, "client_secret": c.secret,
+        "refresh_token": "1//0-agys-probe-invalid", "grant_type": "refresh_token",
+      ])
+      return true
+    } catch let e as AgysError {
+      return e.message.contains("invalid_grant")
+    } catch {
+      return false
+    }
   }
 
   static func cacheClient(_ c: OAuthClient, binary: String, store: AgysStore) {
@@ -273,7 +364,11 @@ public actor AuthService {
     store: AgysStore, hint: String?, openBrowser: Bool, printURL: @Sendable (URL) -> Void
   ) async throws -> LoginResult {
     let known = try? await oauthClient(store: store)
-    let candidates = known.map { [$0] } ?? Self.allCandidates()
+    let all = Self.allCandidates()
+    let candidates = known.map { [$0] }
+      ?? Self.regularFirst(all.map(\.id)).reduce(into: [OAuthClient]()) { acc, id in
+        if !acc.contains(where: { $0.id == id }) { acc += all.filter { $0.id == id } }
+      }
     guard let first = candidates.first else {
       throw AgysError("could not find agy's OAuth client; install agy first")
     }

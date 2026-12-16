@@ -9,7 +9,14 @@ func eprint(_ s: String) {
 public enum Switcher {
   /// 把账号写成 agy 的登录态（下次启动 agy 生效），并写 pin 让菜单栏 App 跟随。
   public static func use(_ entry: AgysStore.Entry, store: AgysStore, auth: AuthService = .shared) async throws {
-    let token = try await auth.freshToken(email: entry.email, store: store)
+    let token: StoredToken
+    do {
+      token = try await auth.freshToken(email: entry.email, store: store)
+    } catch let e as AgysError {
+      // 统一登录的 token 交给 agy 自己续期：续不了也照样写回去
+      guard let saved = store.token(for: entry.email), saved.unified else { throw e }
+      token = saved
+    }
     try AgyCredential.write(email: entry.email, token: token)
     writePin(entry.email, store: store)
   }
@@ -19,18 +26,32 @@ public enum Switcher {
     try? Data((email + "\n").utf8).write(to: store.directory.appendingPathComponent("pin"), options: .atomic)
   }
 
+  public struct ImportResult: Sendable, Equatable {
+    public let email: String
+    /// 存下的是统一登录的 token：查额度只有"All Models"，需改用 `agys add` 登录这个账号
+    public let quotaLimited: Bool
+  }
+
   /// 把 agy 当前登录的账号存进 agys。
   @discardableResult
-  public static func importCurrent(alias: String?, store: AgysStore) throws -> String {
+  public static func importCurrent(alias: String?, store: AgysStore) throws -> ImportResult {
     guard let cred = AgyCredential.read() else {
-      throw AgysError("keychain item gemini/antigravity not found; sign in with `agy` first")
+      throw AgysError("agy is not signed in (no keychain item or token file found); sign in with `agy` first")
     }
     guard let email = cred.email, let token = cred.token else {
-      throw AgysError("agy's keychain item has no refresh token or email")
+      throw AgysError("agy's sign-in has no refresh token or email")
     }
-    try store.saveToken(token, for: email)
+    let keep = keepsExisting(current: token, existing: store.token(for: email))
+    if !keep { try store.saveToken(token, for: email) }
     try store.upsert(email: email, alias: alias)
-    return email
+    return ImportResult(email: email, quotaLimited: token.unified && !keep)
+  }
+
+  /// 统一登录的 token 查额度时只返回"All Models"、没有周/5 小时窗口和会员等级（已实测），
+  /// 所以已有普通 token 时保留普通的；切到该账号时写旧轨道，agy 照常可用。
+  static func keepsExisting(current: StoredToken, existing: StoredToken?) -> Bool {
+    guard current.unified, let existing else { return false }
+    return !existing.unified
   }
 
   // MARK: 切号确认（并入原 agy-switch-guard.sh）

@@ -72,7 +72,7 @@ final class NativeBackendTests: XCTestCase {
 
   func testAgyCredentialKeepsWriterID() throws {
     let tok = StoredToken(accessToken: "at", refreshToken: "rt", expiry: Date(), expiresIn: 3599)
-    let prev = AgyCredential(email: "old@example.org", token: nil, writerID: "W123", authMethod: "consumer")
+    let prev = AgyCredential(email: "old@example.org", token: nil, writerID: "W123", authMethod: "consumer", unified: false, extras: nil)
     let obj = AgyCredential.json(email: "new@example.org", token: tok, previous: prev)
     XCTAssertEqual(obj["id_token_email"] as? String, "new@example.org")
     XCTAssertEqual(obj["writer_id"] as? String, "W123")
@@ -201,5 +201,220 @@ final class NativeBackendTests: XCTestCase {
       let found = await AuthService.findWorkingClient(ids: ids, secrets: secrets, refreshToken: rt)
       XCTAssertEqual(found?.id, obj["client_id"] as? String)
     }
+  }
+
+  /// agy 1.5.32+ 的文件存储：原子写入、权限 600、沿用 writer_id、读回一致。
+  func testAgyCredentialFileRoundTrip() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("agys-cred-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("antigravity-cli/antigravity-oauth-token")
+    XCTAssertNil(AgyCredential.readFile(at: url))
+
+    let original = #"{"token":{"access_token":"a1","token_type":"Bearer","refresh_token":"r1","expiry":"2026-12-16T17:13:02.870068+08:00","expires_in":3599},"auth_method":"consumer","id_token_email":"one@example.com","writer_id":"w-123"}"#
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(original.utf8).write(to: url)
+    let prev = try XCTUnwrap(AgyCredential.readFile(at: url))
+    XCTAssertEqual(prev.email, "one@example.com")
+    XCTAssertEqual(prev.writerID, "w-123")
+    XCTAssertEqual(prev.token?.refreshToken, "r1")
+
+    let tok = try XCTUnwrap(StoredToken([
+      "access_token": "a2", "refresh_token": "r2", "token_type": "Bearer",
+      "expiry": "2026-12-16T10:00:00.000Z", "expires_in": 3599,
+    ]))
+    try AgyCredential.writeFile(at: url, json: AgyCredential.json(email: "two@example.com", token: tok, previous: prev))
+    let now = try XCTUnwrap(AgyCredential.readFile(at: url))
+    XCTAssertEqual(now.email, "two@example.com")
+    XCTAssertEqual(now.writerID, "w-123")
+    XCTAssertEqual(now.authMethod, "consumer")
+    XCTAssertEqual(now.token?.refreshToken, "r2")
+    let perms = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+    XCTAssertEqual(perms, 0o600)
+    let leftovers = try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
+    XCTAssertEqual(leftovers, ["antigravity-oauth-token"])
+  }
+
+  // MARK: agy 统一登录（1.5.30+）
+
+  final class MemKeychain: @unchecked Sendable {
+    private let lock = NSLock()
+    var items: [String: String] = [:]
+    var store: AgyCredential.Store {
+      AgyCredential.Store(
+        read: { acct in self.lock.withLock { self.items[acct] } },
+        write: { acct, json in
+          let data = try JSONSerialization.data(withJSONObject: json)
+          self.lock.withLock { self.items[acct] = String(decoding: data, as: UTF8.self) }
+        })
+    }
+    func json(_ acct: String) -> [String: Any]? {
+      lock.withLock { items[acct] }.flatMap { Keychain.decodeJSON($0) }
+    }
+  }
+
+  private func tempHome() -> AgyCredential.Paths {
+    AgyCredential.Paths(home: FileManager.default.temporaryDirectory.appendingPathComponent("agys-home-\(UUID().uuidString)"))
+  }
+
+  private func credJSON(_ email: String, refresh: String, unified: Bool = false, writer: String? = nil) -> String {
+    var obj: [String: Any] = [
+      "token": ["access_token": "a-\(refresh)", "token_type": "Bearer", "refresh_token": refresh,
+                "expiry": "2026-12-16T17:13:02.870068+08:00", "expires_in": 3599],
+      "auth_method": "consumer", "id_token_email": email,
+    ]
+    if unified { obj["unified"] = true }
+    if let writer { obj["writer_id"] = writer }
+    return String(decoding: try! JSONSerialization.data(withJSONObject: obj), as: UTF8.self)
+  }
+
+  private func touch(_ url: URL, _ text: String = "") throws {
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(text.utf8).write(to: url)
+  }
+
+  func testActiveSlotFollowsFlagFiles() throws {
+    let paths = tempHome()
+    defer { try? FileManager.default.removeItem(at: paths.home) }
+    XCTAssertEqual(AgyCredential.activeSlot(paths: paths, env: [:]), .legacy)
+    try touch(paths.desktopFlag)
+    XCTAssertEqual(AgyCredential.activeSlot(paths: paths, env: [:]), .unified)
+    XCTAssertEqual(AgyCredential.activeSlot(paths: paths, env: ["AGY_UNIFIED_LOGIN": "0"]), .legacy)
+    try FileManager.default.removeItem(at: paths.desktopFlag)
+    try touch(paths.fileFlag)
+    XCTAssertEqual(AgyCredential.activeSlot(paths: paths, env: [:]), .unified)
+    XCTAssertEqual(paths.desktopFlag.path, paths.home.path + "/.gemini/antigravity-unified-session")
+    XCTAssertEqual(paths.unifiedFile.lastPathComponent, "antigravity-oauth-token-unified")
+    XCTAssertEqual(paths.fileFlag.lastPathComponent, "antigravity-oauth-token-unified-session")
+  }
+
+  func testReadPicksTheSlotAgyReads() throws {
+    let paths = tempHome()
+    defer { try? FileManager.default.removeItem(at: paths.home) }
+    let kc = MemKeychain()
+    kc.items["antigravity"] = credJSON("legacy@example.com", refresh: "rl")
+    kc.items["antigravity-unified"] = credJSON("uni@example.com", refresh: "ru", unified: true)
+    // 没有标记：只读旧轨道，不读孤立的统一登录项
+    XCTAssertEqual(AgyCredential.read(paths: paths, keychain: kc.store, env: [:])?.email, "legacy@example.com")
+    // 有标记：读统一登录，token 带 unified
+    try touch(paths.desktopFlag)
+    let u = try XCTUnwrap(AgyCredential.read(paths: paths, keychain: kc.store, env: [:]))
+    XCTAssertEqual(u.email, "uni@example.com")
+    XCTAssertTrue(u.unified)
+    XCTAssertEqual(u.token?.unified, true)
+    // 有标记但统一登录为空：退回旧轨道
+    kc.items["antigravity-unified"] = nil
+    XCTAssertEqual(AgyCredential.read(paths: paths, keychain: kc.store, env: [:])?.email, "legacy@example.com")
+  }
+
+  func testLegacyReadsKeychainBeforeFallbackFile() throws {
+    let paths = tempHome()
+    defer { try? FileManager.default.removeItem(at: paths.home) }
+    let kc = MemKeychain()
+    try touch(paths.legacyFile, credJSON("file@example.com", refresh: "rf"))
+    XCTAssertEqual(AgyCredential.read(paths: paths, keychain: kc.store, env: [:])?.email, "file@example.com")
+    kc.items["antigravity"] = credJSON("kc@example.com", refresh: "rk")
+    XCTAssertEqual(AgyCredential.read(paths: paths, keychain: kc.store, env: [:])?.email, "kc@example.com")
+  }
+
+  func testSwitchToLegacyAccountLeavesUnifiedSignInAndRemovesFlag() throws {
+    let paths = tempHome()
+    defer { try? FileManager.default.removeItem(at: paths.home) }
+    let kc = MemKeychain()
+    kc.items["antigravity-unified"] = credJSON("uni@example.com", refresh: "ru", unified: true, writer: "wu")
+    try touch(paths.desktopFlag)
+    let tok = StoredToken(accessToken: "a2", refreshToken: "r2", expiry: Date().addingTimeInterval(3600), expiresIn: 3599)
+    try AgyCredential.write(email: "two@example.com", token: tok, paths: paths, keychain: kc.store)
+
+    XCTAssertFalse(FileManager.default.fileExists(atPath: paths.desktopFlag.path))
+    XCTAssertEqual(AgyCredential.activeSlot(paths: paths, env: [:]), .legacy)
+    // 统一登录项原样保留
+    XCTAssertEqual(kc.json("antigravity-unified")?["id_token_email"] as? String, "uni@example.com")
+    // 旧轨道钥匙串项不存在时写兜底文件，且不带 unified、不沿用统一登录的 writer_id
+    XCTAssertNil(kc.items["antigravity"])
+    let written = try XCTUnwrap(AgyCredential.readFile(at: paths.legacyFile))
+    XCTAssertEqual(written.email, "two@example.com")
+    XCTAssertFalse(written.unified)
+    XCTAssertNil(written.writerID)
+    XCTAssertEqual(AgyCredential.read(paths: paths, keychain: kc.store, env: [:])?.email, "two@example.com")
+  }
+
+  func testSwitchToLegacyWritesExistingKeychainItemAndFile() throws {
+    let paths = tempHome()
+    defer { try? FileManager.default.removeItem(at: paths.home) }
+    let kc = MemKeychain()
+    kc.items["antigravity"] = credJSON("old@example.com", refresh: "ro", writer: "w1")
+    try touch(paths.legacyFile, credJSON("old@example.com", refresh: "ro", writer: "w1"))
+    try touch(paths.fileFlag)
+    let tok = StoredToken(accessToken: "a2", refreshToken: "r2", expiry: Date().addingTimeInterval(3600), expiresIn: 3599)
+    try AgyCredential.write(email: "two@example.com", token: tok, paths: paths, keychain: kc.store)
+    XCTAssertEqual(kc.json("antigravity")?["id_token_email"] as? String, "two@example.com")
+    XCTAssertEqual(kc.json("antigravity")?["writer_id"] as? String, "w1")
+    XCTAssertEqual(AgyCredential.readFile(at: paths.legacyFile)?.email, "two@example.com")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: paths.fileFlag.path))
+  }
+
+  func testSwitchToUnifiedAccountWritesUnifiedSlotAndFlag() throws {
+    let paths = tempHome()
+    defer { try? FileManager.default.removeItem(at: paths.home) }
+    let kc = MemKeychain()
+    kc.items["antigravity"] = credJSON("legacy@example.com", refresh: "rl")
+    var tok = StoredToken(accessToken: "au", refreshToken: "ru", expiry: Date().addingTimeInterval(3600), expiresIn: 3599)
+    tok.unified = true
+    try AgyCredential.write(email: "uni@example.com", token: tok, paths: paths, keychain: kc.store)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: paths.desktopFlag.path))
+    XCTAssertEqual(kc.json("antigravity-unified")?["unified"] as? Bool, true)
+    XCTAssertEqual(kc.json("antigravity")?["id_token_email"] as? String, "legacy@example.com")
+    let now = try XCTUnwrap(AgyCredential.read(paths: paths, keychain: kc.store, env: [:]))
+    XCTAssertEqual(now.email, "uni@example.com")
+    XCTAssertEqual(now.token?.refreshToken, "ru")
+  }
+
+  func testExtraFieldsKeptOnlyForSameAccount() throws {
+    let raw = #"{"token":{"access_token":"a","token_type":"Bearer","refresh_token":"r","expiry":"2026-12-16T18:27:36.733591+08:00"},"auth_method":"consumer","unified":true,"id_token_email":"u@example.com","tier_display_name":"Google AI Ultra"}"#
+    let prev = AgyCredential.parse(try XCTUnwrap(Keychain.decodeJSON(raw)), slot: .unified)
+    var tok = StoredToken(accessToken: "a2", refreshToken: "r2", expiry: nil, expiresIn: 3599)
+    tok.unified = true
+    XCTAssertEqual(AgyCredential.json(email: "u@example.com", token: tok, previous: prev)["tier_display_name"] as? String, "Google AI Ultra")
+    XCTAssertNil(AgyCredential.json(email: "other@example.com", token: tok, previous: prev)["tier_display_name"])
+    XCTAssertEqual(AgyCredential.json(email: "u@example.com", token: tok, previous: prev)["unified"] as? Bool, true)
+  }
+
+  func testImportKeepsRegularTokenOverUnified() {
+    var uni = StoredToken(accessToken: "a", refreshToken: "ru", expiry: nil, expiresIn: 3599)
+    uni.unified = true
+    let regular = StoredToken(accessToken: "b", refreshToken: "rl", expiry: nil, expiresIn: 3599)
+    XCTAssertTrue(Switcher.keepsExisting(current: uni, existing: regular))
+    XCTAssertFalse(Switcher.keepsExisting(current: uni, existing: nil))
+    XCTAssertFalse(Switcher.keepsExisting(current: uni, existing: uni))
+    XCTAssertFalse(Switcher.keepsExisting(current: regular, existing: regular))
+  }
+
+  func testRegularClientIsTriedFirst() {
+    let fp = AuthService.fingerprint("b.apps.googleusercontent.com")
+    XCTAssertEqual(fp.count, 16)
+    XCTAssertEqual(
+      AuthService.regularFirst(["a.apps", "b.apps.googleusercontent.com", "c.apps"], fingerprint: fp),
+      ["b.apps.googleusercontent.com", "a.apps", "c.apps"])
+  }
+
+  /// 实机：agy 程序里按指纹认出的客户端就是缓存的普通客户端，且无需真实 token 即可验证 secret。
+  func testLiveRegularClientFingerprint() async throws {
+    try XCTSkipUnless(ProcessInfo.processInfo.environment["AGYS_LIVE_NATIVE"] == "1")
+    let cached = try XCTUnwrap(Keychain.read(service: "agys", account: "__client__").flatMap(Keychain.decodeJSON))
+    let id = try XCTUnwrap(cached["client_id"] as? String)
+    XCTAssertEqual(AuthService.fingerprint(id), AuthService.regularClientFingerprint)
+    let all = AuthService.allCandidates()
+    XCTAssertEqual(AuthService.regularFirst(all.map(\.id)).first, id)
+    var valid: [OAuthClient] = []
+    for c in all where c.id == id { if await AuthService.pairIsValid(c) { valid.append(c) } }
+    XCTAssertEqual(valid.map(\.secret), [cached["client_secret"] as? String].compactMap { $0 })
+  }
+
+  func testStoredTokenKeepsUnifiedMarker() throws {
+    var tok = StoredToken(accessToken: "a", refreshToken: "r", expiry: nil, expiresIn: 3599)
+    XCTAssertNil(tok.storeJSON()["unified"])
+    tok.unified = true
+    let back = try XCTUnwrap(StoredToken(tok.storeJSON()))
+    XCTAssertTrue(back.unified)
   }
 }

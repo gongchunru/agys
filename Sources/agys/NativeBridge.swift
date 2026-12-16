@@ -18,8 +18,8 @@ enum NativeBackend {
         try await Switcher.use(try store.resolve(args[1]), store: store)
         return Data()
       case "import":
-        try Switcher.importCurrent(alias: nil, store: store)
-        return Data()
+        let r = try Switcher.importCurrent(alias: nil, store: store)
+        return r.quotaLimited ? Data("quota-limited \(r.email)\n".utf8) : Data()
       case "rm" where args.count >= 2:
         try store.remove(email: try store.resolve(args[1]).email)
         return Data()
