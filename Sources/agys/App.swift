@@ -626,6 +626,18 @@ struct Panel: View {
             }
           }.disabled(
             model.login != nil || model.listing || !model.busy.isEmpty || model.switching != nil)
+          Button(CLIInstaller.isInstalled ? t.menuCLIInstalled : t.menuInstallCLI) {
+            switch CLIInstaller.install() {
+            case .installed(let backup):
+              showToast(t.cliInstalled(CLIInstaller.target.path, backup: backup, onPath: CLIInstaller.onPath()))
+            case .alreadyInstalled:
+              showToast(t.cliInstalled(CLIInstaller.target.path, backup: nil, onPath: CLIInstaller.onPath()))
+            case .notBundled:
+              showToast(t.cliNotBundled)
+            case .failed(let msg):
+              showToast(t.cliInstallFailed(msg))
+            }
+          }
           Divider()
           Toggle(t.menuPrivacyMask, isOn: $privacy)
           Toggle(t.menuRingMode, isOn: $rings)

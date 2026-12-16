@@ -81,6 +81,18 @@ struct L10n: Sendable {
   var menuRingMode: String { en ? "Ring Quota Style" : "圆环展示额度" }
   var menuShowName: String { en ? "Show Account Name" : "显示账号名" }
   var menuShowEmail: String { en ? "Show Full Email" : "显示邮箱（完整）" }
+  var menuInstallCLI: String { en ? "Install Command Line Tool (agys)" : "安装命令行工具 agys" }
+  var menuCLIInstalled: String { en ? "Command Line Tool Installed ✓" : "命令行工具 agys 已安装 ✓" }
+  func cliInstalled(_ path: String, backup: String?, onPath: Bool) -> String {
+    var s = en ? "agys installed at \(path)" : "已安装 agys 到 \(path)"
+    if let backup { s += en ? " (old one saved as \((backup as NSString).lastPathComponent))" : "（旧的已备份为 \((backup as NSString).lastPathComponent)）" }
+    if !onPath { s += en ? ". Add ~/.local/bin to your PATH." : "。请把 ~/.local/bin 加入 PATH。" }
+    return s
+  }
+  var cliNotBundled: String {
+    en ? "This build has no bundled command line tool." : "当前构建未包含命令行工具。"
+  }
+  func cliInstallFailed(_ msg: String) -> String { en ? "Install failed: \(msg)" : "安装失败：\(msg)" }
   var menuMembersOnly: String { en ? "Paid Accounts Only" : "只展示会员账号" }
   var emptyMembersOnly: String {
     en ? "No paid accounts found" : "暂无会员账号"
@@ -324,10 +336,10 @@ struct L10n: Sendable {
     switch error {
     case .cliNotFound:
       return en
-        ? "agyx CLI not found. Install agyx or set AGYS_CLI."
-        : "未找到 agyx CLI，请先安装 agyx 或设置 AGYS_CLI"
+        ? "agys CLI not found. Install agys (or the legacy agyx) or set AGYS_CLI."
+        : "未找到 agys CLI，请先安装 agys（或旧版 agyx），或设置 AGYS_CLI"
     case .listFailed:
-      return en ? "Failed to read accounts from agyx CLI" : "无法读取账号列表，请检查 agyx CLI"
+      return en ? "Failed to read accounts from agys CLI" : "无法读取账号列表，请检查 agys CLI"
     case .loginIncomplete:
       return en ? "Sign-in was not completed. Please try again." : "登录未完成，请重试"
     case .actionFailed:

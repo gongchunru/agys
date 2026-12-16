@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 A lightweight native macOS 15+ menu bar app for monitoring multi-account Gemini remaining quota, expanding full per-model breakdowns on demand, and switching accounts in one click.
 
-`agys` is an independent SwiftUI / AppKit menu bar frontend. It bundles no third-party login or API source code, and delegates account listing, usage queries, and account switching to your locally installed `agys` CLI (formerly named `agyx`; the legacy name is still detected).
+`agys` is an independent SwiftUI / AppKit menu bar frontend. Since v0.8.7 it is self-contained: account listing, quota queries, switching, sign-in, import and removal are implemented natively, and the app ships its own `agys` command line tool. No separate CLI (including the legacy `agyx`) is required.
 
 ## Preview
 
@@ -43,16 +43,27 @@ A lightweight native macOS 15+ menu bar app for monitoring multi-account Gemini 
 ## Requirements
 
 - macOS 15.0 or later (Apple Silicon & Intel Universal)
-- Locally installed `agys` CLI (legacy name: `agyx`) supporting `ls`, `usage <account> --json`, `use`, `add`, `import`, and `rm`
+- [Antigravity](https://antigravity.google) `agy` installed and signed in at least once (agys switches the account `agy` uses)
 - Xcode 16+ / Swift 6.0+ (only required when building from source)
 
-`agys` automatically locates the CLI in the following order (the legacy `agyx` name is tried after `agys`):
+### Command line tool
 
-1. `AGYS_CLI` environment variable (if set)
-2. `~/.local/bin/agys`, then `~/.local/bin/agys-cli`
-3. `/opt/homebrew/bin/agys`, `/usr/local/bin/agys`
-4. Legacy: `~/.local/bin/agyx`, `/opt/homebrew/bin/agyx`, `/usr/local/bin/agyx`, `/Applications/Agyx.app/Contents/MacOS/agyx`
-5. `agys` / `agyx` in `$PATH`
+`agys.app` bundles the `agys` CLI at `agys.app/Contents/MacOS/agys-cli`. Choose **Install Command Line Tool (agys)** in the `•••` menu to link it to `~/.local/bin/agys` (an existing file there is renamed to `agys.bak-<time>` first). The link follows app updates. Make sure `~/.local/bin` is in your `PATH`.
+
+```text
+agys ls                      list accounts (* = the one agy uses now)
+agys usage [ACCOUNT…] [--json]
+agys use ACCOUNT [-y]        switch agy to ACCOUNT
+agys ACCOUNT [agy args…]     switch, then launch agy (same as `agys run`)
+agys start                   launch agy with the current account
+agys restart ACCOUNT         inside an agys-launched agy session: switch and resume the conversation
+agys add [--alias NAME]      sign in a new Google account in the browser
+agys import [--alias NAME]   save the account agy is signed in with
+agys alias ACCOUNT NAME      set a short name
+agys rm ACCOUNT              remove a saved account
+```
+
+`ACCOUNT` can be a number from `agys ls`, an email, an alias, a unique prefix, or `next`. Data stays compatible with earlier versions (`~/.config/agys/` and the `agys` Keychain items; legacy `~/.config/agyx/` is read as a fallback).
 
 > **Menu bar shows `—` with a single account?** The menu bar follows the account marked `*` in `agys ls` (the one `agy` is currently signed in with). If none is marked — e.g. you only ran `add` — it falls back to the lowest remaining quota across all accounts. Run `agys use 1` to make an account current.
 
@@ -105,4 +116,4 @@ open ~/Applications/agys.app
 
 ## License
 
-Released under the [MIT License](LICENSE). `agys` is an independent frontend wrapper around your local CLI and does not include or redistribute any upstream CLI binary or source code.
+Released under the [MIT License](LICENSE). `agys` is an independent implementation and does not include or redistribute any upstream binary or source code. It reads the OAuth client from your locally installed `agy` at runtime.

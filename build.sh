@@ -10,7 +10,9 @@ app="$PWD/.build/agys.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$PWD/Resources/AppIcon.icns" "$PWD/Resources/MenuBarLogo.png" "$app/Contents/Resources/"
-cp "$(swift build "${build_args[@]}" --show-bin-path)/agys" "$app/Contents/MacOS/agys"
+bin_path="$(swift build "${build_args[@]}" --show-bin-path)"
+cp "$bin_path/agys" "$app/Contents/MacOS/agys"
+cp "$bin_path/agys-cli" "$app/Contents/MacOS/agys-cli"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>io.github.gongchunru.agys</string>
@@ -18,12 +20,13 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>agys</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>30</string>
-<key>CFBundleShortVersionString</key><string>0.8.6</string>
+<key>CFBundleVersion</key><string>31</string>
+<key>CFBundleShortVersionString</key><string>0.8.7</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
+codesign --force --sign - "$app/Contents/MacOS/agys-cli"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 echo "$app"

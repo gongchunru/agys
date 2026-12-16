@@ -4,7 +4,7 @@
 
 轻量级原生 macOS 15+ 菜单栏应用，用于查看多账号 Gemini 剩余额度、按需展开全部模型分项额度，并支持一键切换账号。
 
-`agys` 仅提供独立实现的 SwiftUI / AppKit 菜单栏前端界面，不包含任何第三方登录或接口源码，运行时通过调用你本机已安装的 `agys` CLI（旧名 `agyx`，仍兼容识别） 完成账号列表、额度查询与切换操作。
+`agys` 仅提供独立实现的 SwiftUI / AppKit 菜单栏前端界面，自 v0.8.7 起不再依赖任何外部 CLI（包括旧版 `agyx`）：账号列表、额度查询、切换、登录、导入与删除均由 App 原生实现，并自带 `agys` 命令行工具。
 
 ## 界面预览
 
@@ -43,16 +43,27 @@
 ## 环境要求
 
 - macOS 15.0 及以上（Apple Silicon 与 Intel 通用）
-- 本机已安装可用的 `agys` CLI（旧名 `agyx`；支持 `ls`、`usage <account> --json`、`use`、`add`、`import`、`rm` 子命令）
+- 已安装 [Antigravity](https://antigravity.google) 的 `agy`，并至少登录过一次（agys 切换的就是 `agy` 使用的账号）
 - Xcode 16+ / Swift 6.0+（仅源码编译时需要）
 
-`agys` 按以下顺序自动探测 CLI 路径（旧名 `agyx` 排在 `agys` 之后）：
+### 命令行工具
 
-1. 环境变量 `AGYS_CLI`（如已设置）
-2. `~/.local/bin/agys`，其次 `~/.local/bin/agys-cli`
-3. `/opt/homebrew/bin/agys`、`/usr/local/bin/agys`
-4. 旧名：`~/.local/bin/agyx`、`/opt/homebrew/bin/agyx`、`/usr/local/bin/agyx`、`/Applications/Agyx.app/Contents/MacOS/agyx`
-5. `$PATH` 中的 `agys` / `agyx`
+`agys.app` 自带 `agys` 命令行，位于 `agys.app/Contents/MacOS/agys-cli`。在 `•••` 菜单点「安装命令行工具 agys」，会在 `~/.local/bin/agys` 建立指向它的链接（原有同名文件会先改名为 `agys.bak-<时间>`），App 更新后自动跟随。请确认 `~/.local/bin` 在 `PATH` 中。
+
+```text
+agys ls                      列出账号（* 为 agy 当前使用的账号）
+agys usage [账号…] [--json]   查询额度
+agys use 账号 [-y]            把 agy 切到该账号
+agys 账号 [agy 参数…]          切号并启动 agy（同 agys run）
+agys start                   用当前账号启动 agy
+agys restart 账号             在 agys 启动的 agy 会话里切号并接着原对话重启
+agys add [--alias 名字]       在浏览器登录新的 Google 账号
+agys import [--alias 名字]    保存 agy 当前登录的账号
+agys alias 账号 名字          设置简称
+agys rm 账号                  删除已保存的账号
+```
+
+「账号」可以是 `agys ls` 里的序号、邮箱、简称、唯一前缀或 `next`。数据与旧版兼容（`~/.config/agys/` 与钥匙串中的 `agys` 条目；旧的 `~/.config/agyx/` 作为兜底读取）。
 
 > **只有一个账号，菜单栏却只显示 `—`？** 菜单栏跟随 `agys ls` 里带 `*` 的账号（即 `agy` 当前登录的账号）。若没有任何账号带 `*`（比如只执行过 `add`），会退回显示所有账号里最低的剩余额度。执行 `agys use 1` 可把该账号设为当前账号。
 
@@ -105,4 +116,4 @@ open ~/Applications/agys.app
 
 ## 许可证
 
-本项目代码采用 [MIT License](LICENSE) 开源。`agys` 仅作为本地 CLI 的独立前端封装，不包含也不再分发任何上游 CLI 程序或源码。
+本项目代码采用 [MIT License](LICENSE) 开源。`agys` 为独立实现，不包含也不分发任何上游程序或源码；运行时从本机已安装的 `agy` 中读取 OAuth 客户端信息。

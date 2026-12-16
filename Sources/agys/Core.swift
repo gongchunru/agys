@@ -356,6 +356,7 @@ enum Backend {
       if exists(expanded) { return expanded }
     }
     var candidates = [
+      Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/agys-cli").path,
       "\(home)/.local/bin/agys",
       "\(home)/.local/bin/agys-cli",
       "/opt/homebrew/bin/agys",
@@ -379,13 +380,21 @@ enum Backend {
   }
 
   static var cliCommandName: String {
-    guard let cli = resolveCLI() else { return "agys" }
+    guard let cli = resolveCLI() ?? ShellCLILookup.shared.cachedPath else { return "agys" }
     let base = (cli as NSString).lastPathComponent.lowercased()
     return base.hasPrefix("agys") ? "agys" : "agyx"
   }
 
   static func run(_ args: [String]) async throws -> Data {
-    guard let cli = resolveCLI() else { throw Failure.cliNotFound }
+    // 先走原生实现（ls / usage）；不支持或缺数据时再回退到外部 CLI。
+    if let native = try await NativeBackend.handle(args) { return native }
+    var found = resolveCLI()
+    if found == nil {
+      // 固定路径都没有：从 Finder 启动的 App 拿不到用户 shell 的 PATH，
+      // 这里退回到登录 shell 里 `command -v` 找一次（nvm / mise / ~/bin 等自定义安装）。
+      found = await Task.detached(priority: .utility) { ShellCLILookup.shared.path() }.value
+    }
+    guard let cli = found else { throw Failure.cliNotFound }
     let box = ProcessBox()
     return try await withTaskCancellationHandler {
       try await Task.detached(priority: .utility) {
@@ -1176,5 +1185,69 @@ enum CLISessionMonitor {
       }
       return stopped
     }.value
+  }
+}
+
+
+/// 在用户登录 shell 里查找 agys / agyx。结果缓存；没找到时最多每 60 秒重试一次。
+final class ShellCLILookup: @unchecked Sendable {
+  static let shared = ShellCLILookup()
+  private let lock = NSLock()
+  private var found: String?
+  private var lastAttempt: Date?
+
+  var cachedPath: String? {
+    lock.lock()
+    defer { lock.unlock() }
+    return found
+  }
+
+  func path() -> String? {
+    lock.lock()
+    if let found {
+      lock.unlock()
+      return found
+    }
+    if let lastAttempt, Date().timeIntervalSince(lastAttempt) < 60 {
+      lock.unlock()
+      return nil
+    }
+    lastAttempt = Date()
+    lock.unlock()
+    let result = Self.lookup()
+    lock.lock()
+    found = result
+    lock.unlock()
+    return result
+  }
+
+  static func parse(_ output: String, exists: (String) -> Bool) -> String? {
+    for raw in output.split(whereSeparator: \.isNewline) {
+      let line = raw.trimmingCharacters(in: .whitespaces)
+      if line.hasPrefix("/"), exists(line) { return line }
+    }
+    return nil
+  }
+
+  private static func lookup() -> String? {
+    let shell = ProcessInfo.processInfo.environment["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: shell)
+    p.arguments = ["-ilc", "command -v agys; command -v agyx"]
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    p.standardInput = FileHandle.nullDevice
+    let done = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in done.signal() }
+    do { try p.run() } catch { return nil }
+    if done.wait(timeout: .now() + 4) == .timedOut {
+      p.terminate()
+      return nil
+    }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    return parse(String(decoding: data, as: UTF8.self)) {
+      FileManager.default.isExecutableFile(atPath: $0)
+    }
   }
 }

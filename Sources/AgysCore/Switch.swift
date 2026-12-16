@@ -1,0 +1,248 @@
+import Darwin
+import Foundation
+
+/// 切号、导入、启动 agy、会话内重启。
+func eprint(_ s: String) {
+  FileHandle.standardError.write(Data((s + "\n").utf8))
+}
+
+public enum Switcher {
+  /// 把账号写成 agy 的登录态（下次启动 agy 生效），并写 pin 让菜单栏 App 跟随。
+  public static func use(_ entry: AgysStore.Entry, store: AgysStore, auth: AuthService = .shared) async throws {
+    let token = try await auth.freshToken(email: entry.email, store: store)
+    try AgyCredential.write(email: entry.email, token: token)
+    writePin(entry.email, store: store)
+  }
+
+  public static func writePin(_ email: String, store: AgysStore) {
+    try? FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
+    try? Data((email + "\n").utf8).write(to: store.directory.appendingPathComponent("pin"), options: .atomic)
+  }
+
+  /// 把 agy 当前登录的账号存进 agys。
+  @discardableResult
+  public static func importCurrent(alias: String?, store: AgysStore) throws -> String {
+    guard let cred = AgyCredential.read() else {
+      throw AgysError("keychain item gemini/antigravity not found; sign in with `agy` first")
+    }
+    guard let email = cred.email, let token = cred.token else {
+      throw AgysError("agy's keychain item has no refresh token or email")
+    }
+    try store.saveToken(token, for: email)
+    try store.upsert(email: email, alias: alias)
+    return email
+  }
+
+  // MARK: 切号确认（并入原 agy-switch-guard.sh）
+
+  public struct Environment: Sendable {
+    public let desktopRunning: Bool
+    public let cliSessions: Int
+  }
+
+  public static func detectEnvironment() -> Environment {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/ps")
+    p.arguments = ["-axo", "pid=,args="]
+    var env = ProcessInfo.processInfo.environment
+    env["LC_ALL"] = "C"
+    p.environment = env
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return Environment(desktopRunning: false, cliSessions: 0) }
+    let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    p.waitUntilExit()
+    return parse(ps: text, selfPID: getpid())
+  }
+
+  static func parse(ps text: String, selfPID: Int32) -> Environment {
+    var desktop = false
+    var count = 0
+    for raw in text.split(separator: "\n") {
+      let line = raw.trimmingCharacters(in: .whitespaces)
+      guard let space = line.firstIndex(of: " "), let pid = Int32(line[..<space]) else { continue }
+      let args = line[space...].trimmingCharacters(in: .whitespaces)
+      if args.range(of: #"Antigravity\.app/Contents/(MacOS/Antigravity|Resources/bin/language_server)"#, options: .regularExpression) != nil {
+        desktop = true
+      }
+      if pid == selfPID || args.contains("--hub") || args.contains(".app/Contents/") { continue }
+      let exe = args.split(separator: " ").first.map { ($0 as Substring).split(separator: "/").last ?? "" } ?? ""
+      if exe == "agy" { count += 1 }
+    }
+    return Environment(desktopRunning: desktop, cliSessions: count)
+  }
+
+  /// 交互确认；非交互终端默认不切。返回 true 表示继续。
+  public static func confirm(command: String, target: String, env: Environment, isTTY: Bool, readLine: () -> String?) -> Bool {
+    eprint("")
+    eprint("⚠️  即将切换账号：agys \(command) \(target)")
+    if env.desktopRunning {
+      eprint("  • 检测到 Antigravity 桌面端正在运行：切号后桌面端会自动重载登录态，并中断当前所有执行中的会话与后台任务。")
+    }
+    if env.cliSessions > 0 {
+      eprint("  • 同时检测到 \(env.cliSessions) 个运行中的 agy 终端会话，约 55 分钟后自动刷新 token 时可能覆写全局账号。")
+    }
+    if !env.desktopRunning && env.cliSessions == 0 {
+      eprint("  • 将立即修改本地全局登录凭据（Keychain）。")
+    }
+    guard isTTY else {
+      eprint("已取消切换（非交互终端默认不切）。请向用户确认后附带 --yes（或 AGYS_SKIP_CONFIRM=1）再执行。")
+      return false
+    }
+    FileHandle.standardError.write(Data("确认切换到「\(target)」吗？[y/N] ".utf8))
+    let reply = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    if reply == "y" || reply == "yes" { return true }
+    eprint("已取消切换（默认不切）。")
+    return false
+  }
+
+  // MARK: 启动 agy，并支持会话内重启
+
+  struct RunRecord: Codable {
+    var email: String
+    var pid: Int32
+    var child: Int32
+    var cwd: String
+    var restart: Restart?
+    struct Restart: Codable {
+      var email: String
+      var conversation: String?
+      var after: Double
+    }
+  }
+
+  static func recordURL(_ pid: Int32, store: AgysStore) -> URL {
+    store.runDirectory.appendingPathComponent("\(pid).json")
+  }
+
+  /// 以当前登录账号启动 agy；agy 退出时若有重启请求，就用新账号接着原对话再启动。
+  public static func runAgy(args: [String], email: String, store: AgysStore) throws -> Int32 {
+    guard let agy = AgyLocator.binary() else { throw AgysError("agy not found in PATH or ~/.local/bin") }
+    try FileManager.default.createDirectory(at: store.runDirectory, withIntermediateDirectories: true)
+    let me = getpid()
+    let url = recordURL(me, store: store)
+    defer { try? FileManager.default.removeItem(at: url) }
+    signal(SIGINT, SIG_IGN)  // Ctrl-C 交给前台的 agy
+    var currentArgs = args
+    var currentEmail = email
+    while true {
+      let p = Process()
+      p.executableURL = URL(fileURLWithPath: agy)
+      p.arguments = currentArgs
+      try p.run()
+      var record = RunRecord(
+        email: currentEmail, pid: me, child: p.processIdentifier,
+        cwd: FileManager.default.currentDirectoryPath, restart: nil)
+      try? JSONEncoder().encode(record).write(to: url, options: .atomic)
+      let watcher = watchRestart(url: url, child: p.processIdentifier)
+      p.waitUntilExit()
+      watcher.cancel()
+      guard let data = try? Data(contentsOf: url),
+        let latest = try? JSONDecoder().decode(RunRecord.self, from: data),
+        let req = latest.restart
+      else { return p.terminationStatus }
+      record = latest
+      currentEmail = req.email
+      currentArgs = resumeArgs(original: args, conversation: req.conversation)
+      FileHandle.standardError.write(Data("\nagys: restarting agy as \(req.email)…\n".utf8))
+    }
+  }
+
+  /// 重启时去掉会重新触发初始提示或冲突的参数，再接上原对话。
+  static func resumeArgs(original: [String], conversation: String?) -> [String] {
+    let withValue: Set<String> = ["--conversation", "-r", "--resume", "-i", "--prompt-interactive", "-p", "--print", "--prompt"]
+    let flags: Set<String> = ["-c", "--continue"]
+    var out: [String] = []
+    var i = 0
+    while i < original.count {
+      let a = original[i]
+      let name = a.split(separator: "=", maxSplits: 1).first.map(String.init) ?? a
+      if withValue.contains(name) {
+        i += a.contains("=") ? 1 : 2
+        continue
+      }
+      if flags.contains(a) {
+        i += 1
+        continue
+      }
+      out.append(a)
+      i += 1
+    }
+    if let conversation, !conversation.isEmpty { return out + ["--conversation", conversation] }
+    return out + ["--continue"]
+  }
+
+  private static func watchRestart(url: URL, child: Int32) -> DispatchSourceTimer {
+    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "agys.restart-watch"))
+    final class Box: @unchecked Sendable { var signalled: Date? }
+    let box = Box()
+    timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+    timer.setEventHandler {
+      guard let data = try? Data(contentsOf: url),
+        let rec = try? JSONDecoder().decode(RunRecord.self, from: data), let req = rec.restart
+      else { return }
+      let now = Date().timeIntervalSince1970
+      if box.signalled == nil, now >= req.after {
+        kill(child, SIGTERM)
+        box.signalled = Date()
+      } else if let s = box.signalled, Date().timeIntervalSince(s) > 8 {
+        kill(child, SIGKILL)
+      }
+    }
+    timer.resume()
+    return timer
+  }
+
+  /// 在 agy 会话里调用：找到启动这个 agy 的 `agys run/start`，请求它换号后接着原对话重启。
+  public static func requestRestart(
+    to entry: AgysStore.Entry, delay: Double, force: Bool, store: AgysStore
+  ) async throws {
+    guard let (url, record) = findOwningRecord(store: store) else {
+      throw AgysError("restart needs agy started by agys (`agys run` / `agys start`); none found for this session")
+    }
+    let conversation = ProcessInfo.processInfo.environment["ANTIGRAVITY_CONVERSATION_ID"]
+    if conversation?.isEmpty != false && !force {
+      throw AgysError("could not tell which conversation to resume (ANTIGRAVITY_CONVERSATION_ID is not set); use --force to restart with --continue")
+    }
+    try await use(entry, store: store)
+    var rec = record
+    rec.restart = RunRecord.Restart(
+      email: entry.email, conversation: conversation, after: Date().timeIntervalSince1970 + max(0, delay))
+    try JSONEncoder().encode(rec).write(to: url, options: .atomic)
+  }
+
+  static func findOwningRecord(store: AgysStore) -> (URL, RunRecord)? {
+    let files = (try? FileManager.default.contentsOfDirectory(at: store.runDirectory, includingPropertiesForKeys: nil)) ?? []
+    var byChild: [Int32: (URL, RunRecord)] = [:]
+    for f in files where f.pathExtension == "json" {
+      if let d = try? Data(contentsOf: f), let r = try? JSONDecoder().decode(RunRecord.self, from: d) {
+        byChild[r.child] = (f, r)
+      }
+    }
+    var pid = getppid()
+    for _ in 0..<32 {
+      if let hit = byChild[pid] { return hit }
+      guard let parent = parentPID(of: pid), parent > 1, parent != pid else { return nil }
+      pid = parent
+    }
+    return nil
+  }
+
+  static func parentPID(of pid: Int32) -> Int32? {
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+    return info.kp_eproc.e_ppid
+  }
+
+  /// 清理已经不存在的进程留下的运行记录。
+  public static func pruneRunRecords(store: AgysStore) {
+    let files = (try? FileManager.default.contentsOfDirectory(at: store.runDirectory, includingPropertiesForKeys: nil)) ?? []
+    for f in files where f.pathExtension == "json" {
+      guard let pid = Int32(f.deletingPathExtension().lastPathComponent) else { continue }
+      if kill(pid, 0) != 0 && errno == ESRCH { try? FileManager.default.removeItem(at: f) }
+    }
+  }
+}

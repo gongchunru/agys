@@ -170,10 +170,12 @@ import SwiftUI
     guard let cacheURL else { return }
     let snapshot = QuotaCache.Snapshot(
       accounts: accounts, quotas: quotas, profileNames: profileNames, savedAt: Date())
-    Task.detached(priority: .utility) {
+    // 串行队列按调用顺序落盘；之前每次开独立 Task，旧快照可能晚于新快照写入、把新数据覆盖掉。
+    Self.cacheWriteQueue.async {
       QuotaCache.save(snapshot, to: cacheURL)
     }
   }
+  private static let cacheWriteQueue = DispatchQueue(label: "agys.quota-cache", qos: .utility)
 
   private func ensureProfileName(for a: Account, force: Bool = false) {
     guard force || profileNames[a.id] == nil else { return }

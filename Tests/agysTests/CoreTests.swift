@@ -271,6 +271,14 @@ extension CoreTests {
     m.accounts = [Account(number: 1, email: a.email, alias: "", active: true), b]
     XCTAssertEqual(m.statusSummary.percent, 80)
   }
+  func testShellCLILookupParse() {
+    let out = "Welcome banner\nagys not found\n/Users/x/.nvm/versions/node/v20/bin/agys\n/usr/local/bin/agyx\n"
+    XCTAssertEqual(
+      ShellCLILookup.parse(out) { $0.hasSuffix("/agys") },
+      "/Users/x/.nvm/versions/node/v20/bin/agys")
+    XCTAssertEqual(ShellCLILookup.parse(out) { $0.hasSuffix("/agyx") }, "/usr/local/bin/agyx")
+    XCTAssertNil(ShellCLILookup.parse("agys not found\n") { _ in true })
+  }
   @MainActor func testMenuBarIconRender() throws {
     let cases = [
       ("sparkles", "93%", "agys-menubar-normal.png"),
