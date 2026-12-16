@@ -271,6 +271,45 @@ extension CoreTests {
     m.accounts = [Account(number: 1, email: a.email, alias: "", active: true), b]
     XCTAssertEqual(m.statusSummary.percent, 80)
   }
+  @MainActor func testStatusSummaryWindowAndAggregate() throws {
+    let suite = "agys-test-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let m = Model(cacheURL: nil, defaults: defaults)
+    let json = { (email: String, week: Double, hours: Double) in
+      #"[{"email":"\#(email)","tier":"Google AI Pro","groups":[{"displayName":"Gemini Models","buckets":[{"window":"weekly","remainingFraction":\#(week)},{"window":"5h","remainingFraction":\#(hours)}]}]}]"#
+    }
+    let a = Account(number: 1, email: "a@example.org", alias: "", active: true)
+    let b = Account(number: 2, email: "b@example.org", alias: "", active: false)
+    let c = Account(number: 3, email: "c@example.org", alias: "", active: false)
+    m.accounts = [a, b, c]
+    m.quotas[a.id] = try Quota.read(Data(json(a.email, 0.6, 0.9).utf8), email: a.email)
+    m.quotas[b.id] = try Quota.read(Data(json(b.email, 0.2, 1.0).utf8), email: b.email)
+    m.quotas[c.id] = try Quota.read(Data(json(c.email, 0.35, 0.5).utf8), email: c.email)
+
+    XCTAssertEqual(m.statusWindow, .both)  // 默认：当前账号、7d 和 5h 都显示
+    XCTAssertEqual(m.statusText, "60%·90%")
+    m.statusAggregate = .lowest
+    XCTAssertEqual(m.statusText, "20%·50%")  // 两个窗口各自取最低
+    m.statusAggregate = .current
+    m.statusWindow = .fiveHour
+    XCTAssertEqual(m.statusText, "90%")
+    XCTAssertEqual(m.statusSummary.percent, 90)
+    m.statusWindow = .weekly
+    m.statusAggregate = .average
+    XCTAssertEqual(m.statusSummary.percent, 38)  // (60+20+35)/3 = 38.3
+    m.statusAggregate = .lowest
+    XCTAssertEqual(m.statusSummary.percent, 20)
+    m.statusAggregate = .highest
+    XCTAssertEqual(m.statusSummary.percent, 60)
+    m.statusWindow = .fiveHour
+    XCTAssertEqual(m.statusSummary.percent, 100)
+
+    // 设置会保存
+    let again = Model(cacheURL: nil, defaults: defaults)
+    XCTAssertEqual(again.statusAggregate, .highest)
+    XCTAssertEqual(again.statusWindow, .fiveHour)
+  }
   func testShellCLILookupParse() {
     let out = "Welcome banner\nagys not found\n/Users/x/.nvm/versions/node/v20/bin/agys\n/usr/local/bin/agyx\n"
     XCTAssertEqual(

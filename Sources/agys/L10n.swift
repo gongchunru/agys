@@ -123,6 +123,35 @@ struct L10n: Sendable {
   }
 
   var footerHint: String { en ? "Menu bar shows lowest Gemini" : "菜单栏显示 Gemini 最低值" }
+  var menuStatusBar: String { en ? "Menu Bar Shows" : "菜单栏显示" }
+  var menuStatusWindow: String { en ? "Limit" : "额度窗口" }
+  var menuStatusAggregate: String { en ? "Accounts" : "账号" }
+  func statusWindowName(_ w: Model.StatusWindow) -> String {
+    switch w {
+    case .both: return en ? "Both 7d and 5h" : "7d 和 5h 都显示"
+    case .weekly: return en ? "7d (weekly)" : "7d 周限"
+    case .fiveHour: return en ? "5h" : "5h 限制"
+    }
+  }
+  func statusAggregateName(_ a: Model.StatusAggregate) -> String {
+    switch a {
+    case .current: return en ? "Current account" : "当前账号"
+    case .average: return en ? "Average" : "平均"
+    case .lowest: return en ? "Lowest" : "最低"
+    case .highest: return en ? "Highest" : "最高"
+    }
+  }
+  func footerStatus(_ a: Model.StatusAggregate, _ w: Model.StatusWindow) -> String {
+    let win: String
+    switch w {
+    case .both: win = "7d·5h"
+    case .weekly: win = "7d"
+    case .fiveHour: win = "5h"
+    }
+    return en
+      ? "Menu bar: \(statusAggregateName(a).lowercased()), Gemini \(win)"
+      : "菜单栏：\(statusAggregateName(a)) · Gemini \(win)"
+  }
   var waitingLogin: String { en ? "Waiting for browser sign-in…" : "等待浏览器登录…" }
   var cancel: String { en ? "Cancel" : "取消" }
   var remove: String { en ? "Remove" : "移除" }

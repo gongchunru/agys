@@ -96,6 +96,20 @@ import SwiftUI
     }
   }
 
+  /// 菜单栏数字取哪个时间窗口：7d 和 5h 都显示 / 只看 7 天 / 只看 5 小时
+  enum StatusWindow: String, CaseIterable, Sendable { case both, weekly, fiveHour }
+  /// 菜单栏数字怎么汇总账号：当前账号 / 平均 / 最低 / 最高
+  enum StatusAggregate: String, CaseIterable, Sendable { case current, average, lowest, highest }
+
+  var statusWindow: StatusWindow {
+    didSet { defaults.set(statusWindow.rawValue, forKey: "statusWindow") }
+  }
+  var statusAggregate: StatusAggregate {
+    didSet { defaults.set(statusAggregate.rawValue, forKey: "statusAggregate") }
+  }
+  /// 由界面同步「只看会员账号」开关：平均/最低/最高只统计面板里显示的账号
+  var statusMembersOnly = false
+
   var minutes: Int {
     didSet {
       defaults.set(minutes, forKey: "interval")
@@ -107,13 +121,39 @@ import SwiftUI
 
   /// 菜单栏显示用：有当前账号（ls 里带 * 的）就用它；
   /// 否则（还没执行过 use、或 agy 登录的不是已保存账号）退回所有账号里最低的剩余额度。
+  /// 单个窗口的汇总值；「都显示」时这里取 7d，5h 见 statusText。
   var statusSummary: (percent: Int?, failed: Bool) {
-    if let a = active {
-      return (quotas[a.id]?.minPercent, (schedule[a.id]?.failures ?? 0) > 0)
+    summary(statusWindow == .fiveHour ? { $0.hours?.percent } : { $0.week?.percent })
+  }
+
+  /// 菜单栏文字：「都显示」时为 "7d%·5h%"
+  var statusText: String {
+    func fmt(_ v: Int?) -> String { v.map { "\($0)%" } ?? "—" }
+    guard statusWindow == .both else { return fmt(statusSummary.percent) }
+    let week = summary { $0.week?.percent }.percent
+    let hours = summary { $0.hours?.percent }.percent
+    return week == nil && hours == nil ? "—" : "\(fmt(week))·\(fmt(hours))"
+  }
+
+  private func summary(_ pick: (Quota) -> Int?) -> (percent: Int?, failed: Bool) {
+    func percentOf(_ a: Account) -> Int? { quotas[a.id].flatMap(pick) }
+    if statusAggregate == .current, let a = active {
+      return (percentOf(a), (schedule[a.id]?.failures ?? 0) > 0)
     }
-    let percents = accounts.compactMap { quotas[$0.id]?.minPercent }
-    let anyFailed = accounts.contains { (schedule[$0.id]?.failures ?? 0) > 0 }
-    return (percents.min(), percents.isEmpty && anyFailed)
+    let pool = visibleAccounts(membersOnly: statusMembersOnly)
+    let percents = pool.compactMap(percentOf)
+    let anyFailed = pool.contains { (schedule[$0.id]?.failures ?? 0) > 0 }
+    let value: Int?
+    switch statusAggregate {
+    case .average:
+      value = percents.isEmpty ? nil : Int((Double(percents.reduce(0, +)) / Double(percents.count)).rounded())
+    case .highest:
+      value = percents.max()
+    case .current, .lowest:
+      // 「当前账号」没有带 * 的账号时退回最低值
+      value = percents.min()
+    }
+    return (value, percents.isEmpty && anyFailed)
   }
   var ordered: [Account] { accounts.filter(\.active) + accounts.filter { !$0.active } }
 
@@ -150,6 +190,9 @@ import SwiftUI
     self.cacheURL = cacheURL
     self.defaults = defaults
     self.minutes = (defaults.object(forKey: "interval") as? Int) ?? 15
+    self.statusWindow = defaults.string(forKey: "statusWindow").flatMap(StatusWindow.init) ?? .both
+    self.statusAggregate =
+      defaults.string(forKey: "statusAggregate").flatMap(StatusAggregate.init) ?? .current
     self.lockActiveAccount = defaults.bool(forKey: "lockActiveAccount")
     let savedPin = defaults.string(forKey: "pinnedEmail")?.trimmingCharacters(in: .whitespacesAndNewlines)
     self.pinnedEmail = (savedPin?.isEmpty == false) ? savedPin : nil

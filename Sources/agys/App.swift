@@ -222,13 +222,8 @@ struct PanelToggleGuard {
 
   private func observeStatusIcon() {
     withObservationTracking {
-      let (value, failed) = model.statusSummary
-      let symbol =
-        failed
-        ? "exclamationmark.triangle"
-        : (value ?? 100) < 20 ? "gauge.with.dots.needle.0percent" : "sparkles"
-      let percent = value.map { "\($0)%" } ?? "—"
-      statusItem?.button?.image = MenuBarIcon.image(symbol: symbol, text: percent)
+      // 菜单栏始终显示 logo（"sparkles" 对应 MenuBarLogo.png），额度高低只看百分比
+      statusItem?.button?.image = MenuBarIcon.image(symbol: "sparkles", text: model.statusText)
     } onChange: { [weak self] in
       Task { @MainActor [weak self] in
         self?.observeStatusIcon()
@@ -644,6 +639,14 @@ struct Panel: View {
           Toggle(t.menuShowName, isOn: $name)
           Toggle(t.menuShowEmail, isOn: $mail)
           Toggle(t.menuMembersOnly, isOn: $membersOnly)
+          Menu(t.menuStatusBar) {
+            Picker(t.menuStatusAggregate, selection: $model.statusAggregate) {
+              ForEach(Model.StatusAggregate.allCases, id: \.self) { Text(t.statusAggregateName($0)).tag($0) }
+            }.pickerStyle(.inline)
+            Picker(t.menuStatusWindow, selection: $model.statusWindow) {
+              ForEach(Model.StatusWindow.allCases, id: \.self) { Text(t.statusWindowName($0)).tag($0) }
+            }.pickerStyle(.inline)
+          }
           Divider()
           Toggle(t.menuLockActiveAccount, isOn: $model.lockActiveAccount)
           Toggle(t.menuAutoCheckUpdates, isOn: $updater.autoCheckUpdates)
@@ -750,13 +753,14 @@ struct Panel: View {
               .foregroundStyle(.blue)
               .lineLimit(1)
           } else {
-            Text(t.footerHint).lineLimit(1)
+            Text(t.footerStatus(model.statusAggregate, model.statusWindow)).lineLimit(1)
           }
         }
       }.font(.caption).foregroundStyle(.secondary)
     }.padding(15).frame(width: StatusBarController.panelWidth)
       .fixedSize(horizontal: false, vertical: true)
       .focusEffectDisabled()
+      .onChange(of: membersOnly, initial: true) { _, on in model.statusMembersOnly = on }
       .onChange(of: model.quotaLimitedImport) { _, email in
         guard let email else { return }
         showToast(l10n.importQuotaLimited(email), seconds: 10)
