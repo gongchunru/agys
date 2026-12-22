@@ -417,4 +417,14 @@ final class NativeBackendTests: XCTestCase {
     let back = try XCTUnwrap(StoredToken(tok.storeJSON()))
     XCTAssertTrue(back.unified)
   }
+
+  func testSpawnKeepsChildInOurProcessGroup() throws {
+    // 交互式 agy 必须和 agys 同在前台进程组，否则读写终端会被暂停。
+    let pgid = getpgrp()
+    let same = try Switcher.spawnInForeground(
+      "/bin/sh", args: ["-c", "test \"$(ps -o pgid= -p $$ | tr -d ' ')\" = \"\(pgid)\""])
+    XCTAssertEqual(Switcher.waitForExit(same), 0)
+    XCTAssertEqual(Switcher.waitForExit(try Switcher.spawnInForeground("/bin/sh", args: ["-c", "exit 7"])), 7)
+    XCTAssertEqual(Switcher.waitForExit(try Switcher.spawnInForeground("/bin/sh", args: ["-c", "kill -TERM $$"])), 143)
+  }
 }

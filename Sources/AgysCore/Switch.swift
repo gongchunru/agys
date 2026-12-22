@@ -148,26 +148,61 @@ public enum Switcher {
     var currentArgs = args
     var currentEmail = email
     while true {
-      let p = Process()
-      p.executableURL = URL(fileURLWithPath: agy)
-      p.arguments = currentArgs
-      try p.run()
+      let child = try spawnInForeground(agy, args: currentArgs)
       var record = RunRecord(
-        email: currentEmail, pid: me, child: p.processIdentifier,
+        email: currentEmail, pid: me, child: child,
         cwd: FileManager.default.currentDirectoryPath, restart: nil)
       try? JSONEncoder().encode(record).write(to: url, options: .atomic)
-      let watcher = watchRestart(url: url, child: p.processIdentifier)
-      p.waitUntilExit()
+      let watcher = watchRestart(url: url, child: child)
+      let status = waitForExit(child)
       watcher.cancel()
       guard let data = try? Data(contentsOf: url),
         let latest = try? JSONDecoder().decode(RunRecord.self, from: data),
         let req = latest.restart
-      else { return p.terminationStatus }
+      else { return status }
       record = latest
       currentEmail = req.email
       currentArgs = resumeArgs(original: args, conversation: req.conversation)
       FileHandle.standardError.write(Data("\nagys: restarting agy as \(req.email)…\n".utf8))
     }
+  }
+
+  /// 启动子进程并留在当前进程组里。Foundation 的 `Process` 会把子进程放进新的进程组，
+  /// 交互式 agy 一读写终端就会被 SIGTTIN/SIGTTOU 暂停（ps 状态 T），界面一直空白。
+  /// 子进程的信号处理恢复默认（父进程忽略了 SIGINT），信号屏蔽清空。
+  static func spawnInForeground(_ path: String, args: [String]) throws -> pid_t {
+    var attr: posix_spawnattr_t?
+    posix_spawnattr_init(&attr)
+    defer { posix_spawnattr_destroy(&attr) }
+    var defaults = sigset_t()
+    sigemptyset(&defaults)
+    for s in [SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE, SIGTERM, SIGHUP] { sigaddset(&defaults, s) }
+    posix_spawnattr_setsigdefault(&attr, &defaults)
+    var mask = sigset_t()
+    sigemptyset(&mask)
+    posix_spawnattr_setsigmask(&attr, &mask)
+    posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+    let argv: [UnsafeMutablePointer<CChar>?] = ([path] + args).map { strdup($0) } + [nil]
+    let envp: [UnsafeMutablePointer<CChar>?] =
+      ProcessInfo.processInfo.environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+    defer {
+      argv.forEach { free($0) }
+      envp.forEach { free($0) }
+    }
+    var pid: pid_t = 0
+    let rc = posix_spawn(&pid, path, nil, &attr, argv, envp)
+    guard rc == 0 else { throw AgysError("failed to start agy: \(String(cString: strerror(rc)))") }
+    return pid
+  }
+
+  /// 等子进程退出，返回 shell 风格的退出码（被信号结束时为 128+信号）。
+  static func waitForExit(_ pid: pid_t) -> Int32 {
+    var status: Int32 = 0
+    while waitpid(pid, &status, 0) == -1 {
+      if errno != EINTR { return 1 }
+    }
+    let sig = status & 0x7f
+    return sig == 0 ? (status >> 8) & 0xff : 128 + sig
   }
 
   /// 重启时去掉会重新触发初始提示或冲突的参数，再接上原对话。
