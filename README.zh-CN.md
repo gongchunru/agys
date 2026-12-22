@@ -2,6 +2,8 @@
 
 [English](README.md) | 简体中文
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 轻量级原生 macOS 15+ 菜单栏应用，用于查看多账号 Gemini 剩余额度、按需展开全部模型分项额度，并支持一键切换账号。
 
 `agys` 仅提供独立实现的 SwiftUI / AppKit 菜单栏前端界面，自 v0.8.7 起不再依赖任何外部 CLI（包括旧版 `agyx`）：账号列表、额度查询、切换、登录、导入与删除均由 App 原生实现，并自带 `agys` 命令行工具。
@@ -118,4 +120,4 @@ open ~/Applications/agys.app
 
 ## 许可证
 
-本项目代码采用 [MIT License](LICENSE) 开源。`agys` 为独立实现，不包含也不分发任何上游程序或源码；运行时从本机已安装的 `agy` 中读取 OAuth 客户端信息。
+本项目代码采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`，source-available）许可发布。`agys` 为独立实现，不包含也不分发任何上游程序或源码；运行时从本机已安装的 `agy` 中读取 OAuth 客户端信息。

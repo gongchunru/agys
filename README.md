@@ -2,6 +2,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A lightweight native macOS 15+ menu bar app for monitoring multi-account Gemini remaining quota, expanding full per-model breakdowns on demand, and switching accounts in one click.
 
 `agys` is an independent SwiftUI / AppKit menu bar frontend. Since v0.8.7 it is self-contained: account listing, quota queries, switching, sign-in, import and removal are implemented natively, and the app ships its own `agys` command line tool. No separate CLI (including the legacy `agyx`) is required.
@@ -118,4 +120,4 @@ open ~/Applications/agys.app
 
 ## License
 
-Released under the [MIT License](LICENSE). `agys` is an independent implementation and does not include or redistribute any upstream binary or source code. It reads the OAuth client from your locally installed `agy` at runtime.
+Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`, source-available). `agys` is an independent implementation and does not include or redistribute any upstream binary or source code. It reads the OAuth client from your locally installed `agy` at runtime.
