@@ -832,8 +832,16 @@ extension CoreTests {
     }
     XCTAssertEqual(usageCalls, [], "background sync must keep backoff for failed accounts")
 
-    // 用户点击菜单栏打开面板（retryFailed: true）：即便处于仅手动模式，也应重试失败账号
+    // 仅手动模式：打开面板（retryFailed: true）也不应自动重试失败账号
     m.minutes = 0
+    await m.sync(retryFailed: true)
+    for _ in 0..<50 where m.isBatchRefreshing || !m.busy.isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(usageCalls, [], "manual-only mode must not retry failed accounts on panel open")
+
+    // 开启自动刷新时打开面板：忽略退避，只重试失败账号
+    m.minutes = 15
     await m.sync(retryFailed: true)
     for _ in 0..<100 where m.isBatchRefreshing || !m.busy.isEmpty {
       try await Task.sleep(for: .milliseconds(5))

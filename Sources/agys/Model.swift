@@ -374,7 +374,8 @@ import SwiftUI
     let dueAccounts = ordered.filter { a in
       let itemSchedule = schedule[a.id] ?? Schedule()
       return all
-        || (retryFailed && itemSchedule.failures > 0)
+        // 「仅手动」模式下打开面板也不自动重试，否则一直失败的账号每次打开都会刷新
+        || (retryFailed && minutes > 0 && itemSchedule.failures > 0)
         || itemSchedule.due(active: a.active, minutes: minutes)
     }
     guard !dueAccounts.isEmpty else { return }

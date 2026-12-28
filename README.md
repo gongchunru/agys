@@ -32,7 +32,7 @@ A lightweight native macOS 15+ menu bar app for monitoring multi-account Gemini 
 ### Caching & Rate-Limit-Friendly Refresh
 - **Persistent disk cache**: Saves account lists and the latest quota snapshot to `~/Library/Application Support/agys/cache.json` for instant cold starts and offline fallback.
 - **Staggered serial refresh**: Batch refreshes run serially (active account first, then remaining accounts with 1.2–2.0s jitter), showing live queue progress and preventing duplicate refresh clicks.
-- **Automatic failure retry on open**: Opening the menu bar panel automatically re-queues accounts whose previous refresh failed, while background polling keeps exponential backoff.
+- **Automatic failure retry on open**: Opening the menu bar panel automatically re-queues accounts whose previous refresh failed, while background polling keeps exponential backoff. In manual-only mode, neither runs.
 
 ### Multi-Account Safety & Localization
 - **Pre-switch confirmation & fast CLI conflict detection**: Before switching accounts, `agys` probes running `Antigravity` desktop instances and active `agy` CLI sessions via native `Darwin/libproc` + log-head inspection (filtering out sessions already using the target account) and prompts for confirmation (default: cancel). After switching, an expandable tiered banner distinguishes confirmed other-account sessions from unknown ones, with a safe **Close Old** action to avoid closing unknown sessions by mistake.
